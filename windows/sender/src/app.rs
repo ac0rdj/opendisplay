@@ -43,6 +43,8 @@ pub struct RunConfig {
     /// With several runs in one process: the one cabled device this run may
     /// dial, `usb:<udid>` or `adb:<serial>` (see `discover::Target::only`).
     pub cable: Option<String>,
+    /// Lossless tiles for small changes, to a receiver that draws them.
+    pub tiles: bool,
     /// The display size chosen for the receiver (the tray app's Size).
     pub sizing: crate::size::Sizing,
 }
@@ -57,7 +59,9 @@ impl Default for RunConfig {
             desktop: DesktopOptions {
                 scale: ScalePolicy::Mac,
                 max_fps: None,
+                hevc: true,
             },
+            tiles: true,
             bitrate: None,
             software_encoder: false,
             stay: true,
@@ -146,6 +150,8 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
         let cap = session::POWER_SAVING_FPS;
         desktop.max_fps = Some(desktop.max_fps.map_or(cap, |f| f.min(cap)));
     }
+    // Asked of the PC, not assumed: the plan promises the codec to the receiver.
+    desktop.hevc = desktop.hevc && !cfg.software_encoder && crate::video::has_hevc();
     let r = session::run(
         target,
         backend,
@@ -156,6 +162,7 @@ pub fn run(cfg: &RunConfig, stop: Arc<AtomicBool>, status: Option<StatusFn>) -> 
             exit_on_close: !cfg.stay,
             status: status.clone(),
             power_saving: cfg.battery_saver,
+            tiles: cfg.tiles,
             grace: session::GRACE,
             sizing: cfg.sizing,
         },

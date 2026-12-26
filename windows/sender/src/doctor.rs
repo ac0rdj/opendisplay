@@ -104,7 +104,7 @@ pub fn doctor() {
         None => println!("  Android: no adb; install Android platform-tools for USB"),
     }
 
-    println!("\nGPUs and their H.264 encoders (capture always needs a GPU):");
+    println!("\nGPUs and their encoders (capture always needs a GPU):");
     let _runtime = encoder::Runtime::start();
     let gpus = capture::adapters();
     if gpus.is_empty() {
@@ -114,7 +114,8 @@ pub fn doctor() {
         );
     }
     for (name, luid) in gpus {
-        let encoders = encoder::hardware_encoder_names(luid);
+        let mut encoders = encoder::hardware_encoder_names(luid, encoder::Codec::H264);
+        encoders.extend(encoder::hardware_encoder_names(luid, encoder::Codec::Hevc));
         if encoders.is_empty() {
             println!("  {name}: no hardware encoder (CPU encoding, 30 fps at most)");
         } else {

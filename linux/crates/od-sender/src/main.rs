@@ -428,6 +428,7 @@ fn real_main() -> Result<i32> {
                         desktop: desktop::DesktopOptions {
                             scale: eff.scale.unwrap_or_default(),
                             max_fps: max_fps.or(config.max_fps),
+                            hevc: false,
                         },
                         threads: dev::threads_or_all(threads),
                         encoder: encoder.or(config.encoder).unwrap_or(encoder::Backend::Auto),

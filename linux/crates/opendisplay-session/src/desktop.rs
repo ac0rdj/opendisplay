@@ -10,7 +10,7 @@
 //!   the H.264 High@L5.2 frame-size and macroblock-rate limits (§6.5).
 //! * When that stream is smaller than the default output, the output is
 //!   shrunk to the stream, so capture is 1:1 and the receiver scales once.
-//! * Only H.264: there is no HEVC encoder on this platform (§3.6).
+//! * HEVC only for a host that says it encodes it (`DesktopOptions::hevc`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use opendisplay_proto::control::{Hello, PanelFacts, VideoCap};
 
 pub const H264: &str = "h264";
+pub const HEVC: &str = "hevc";
 
 /// H.264 High@L5.2 MaxFS (macroblocks per frame).
 const MAX_MACROBLOCKS_PER_FRAME: u64 = 36_864;
@@ -67,6 +68,9 @@ pub struct DesktopOptions {
     pub scale: ScalePolicy,
     /// `--max-fps`: lowers the stream rate below the receiver's panel rate.
     pub max_fps: Option<f32>,
+    /// This host encodes HEVC: used where the receiver offers it and it
+    /// costs neither pixels nor frame rate against H.264.
+    pub hevc: bool,
 }
 
 /// Where the panel facts came from.
@@ -225,6 +229,25 @@ fn panel_hz(hello: &Hello) -> u32 {
 
 /// Plan the output and the stream for a receiver.
 pub fn plan(hello: &Hello, opts: &DesktopOptions) -> Result<DesktopPlan, PlanError> {
+    let h264 = plan_codec(hello, opts, H264);
+    if !opts.hevc || hello.video_caps.is_none() {
+        return h264;
+    }
+    let Ok(hevc) = plan_codec(hello, opts, HEVC) else {
+        return h264;
+    };
+    let detail = |s: &StreamPlan| (u64::from(s.width) * u64::from(s.height), s.fps);
+    match h264 {
+        Ok(p) if detail(&p.stream) > detail(&hevc.stream) => Ok(p),
+        _ => Ok(hevc),
+    }
+}
+
+fn plan_codec(
+    hello: &Hello,
+    opts: &DesktopOptions,
+    codec: &'static str,
+) -> Result<DesktopPlan, PlanError> {
     let (source, facts) = match hello.panel_facts() {
         Some(f) => (FactsSource::Panel, f),
         None => {
@@ -272,7 +295,7 @@ pub fn plan(hello: &Hello, opts: &DesktopOptions) -> Result<DesktopPlan, PlanErr
     };
     let explicit = desktop.w > presentable.w || desktop.h > presentable.h;
 
-    let limits = Limits::from_hello(hello, presentable, opts);
+    let limits = Limits::from_hello(hello, presentable, opts, codec);
     let (best, best_fps) = limits.select(desktop)?;
     let desktop_even = Size {
         w: even(desktop.w),
@@ -310,7 +333,7 @@ pub fn plan(hello: &Hello, opts: &DesktopOptions) -> Result<DesktopPlan, PlanErr
             scale,
         },
         stream: StreamPlan {
-            codec: H264,
+            codec,
             width: stream.w,
             height: stream.h,
             fps,
@@ -344,11 +367,12 @@ fn mac_desktop(facts: &PanelFacts) -> (Size, f64) {
     )
 }
 
-/// One `videoCaps` H.264 entry, or the legacy contract (`None`).
+/// One `videoCaps` entry of the codec, or the legacy contract (`None`).
 type Envelope = Option<VideoCap>;
 
 /// Everything that bounds the stream, independent of the source raster.
 struct Limits {
+    codec: &'static str,
     presentable: Size,
     legacy_ceiling: Option<Size>,
     envelopes: Result<Vec<Envelope>, PlanError>,
@@ -356,7 +380,12 @@ struct Limits {
 }
 
 impl Limits {
-    fn from_hello(hello: &Hello, presentable: Size, opts: &DesktopOptions) -> Self {
+    fn from_hello(
+        hello: &Hello,
+        presentable: Size,
+        opts: &DesktopOptions,
+        codec: &'static str,
+    ) -> Self {
         let legacy_ceiling = match (hello.max_encode_wide, hello.max_encode_high) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some(Size { w, h }),
             _ => None,
@@ -365,16 +394,16 @@ impl Limits {
         let envelopes = match &hello.video_caps {
             None => Ok(vec![None]),
             Some(caps) => {
-                let h264: Vec<Envelope> = caps
+                let offered: Vec<Envelope> = caps
                     .iter()
-                    .filter(|c| c.codec.eq_ignore_ascii_case(H264))
+                    .filter(|c| c.codec.eq_ignore_ascii_case(codec))
                     .cloned()
                     .map(Some)
                     .collect();
-                if h264.is_empty() {
+                if offered.is_empty() {
                     Err(PlanError::NoH264)
                 } else {
-                    Ok(h264)
+                    Ok(offered)
                 }
             }
         };
@@ -383,6 +412,7 @@ impl Limits {
             .max_fps
             .map_or(panel, |cap| (cap.round().max(1.0) as u32).min(panel));
         Limits {
+            codec,
             presentable,
             legacy_ceiling,
             envelopes,
@@ -428,13 +458,17 @@ impl Limits {
         if let Some(cap) = cap {
             size = fit(size, cap.max_width, cap.max_height);
         }
-        size = fit_h264_level_frame(size);
+        // The H.264 level limits; an HEVC decoder states its own in its entry.
+        let h264 = self.codec == H264;
+        if h264 {
+            size = fit_h264_level_frame(size);
+        }
         let pps = cap.and_then(|c| c.max_pixels_per_second);
         if let Some(pps) = pps {
             size = fit_pixels(size, pps)?;
         }
         // The panel rate is a display fact, not a decoder promise (§6.1):
-        // above the legacy 60 only when this H.264 entry says so.
+        // above the legacy 60 only when this entry says so.
         let decoder_fps = cap.and_then(|c| c.max_frame_rate).unwrap_or(DEFAULT_FPS);
         let mut fps = self.target_fps.min(decoder_fps);
         if let Some(pps) = pps {
@@ -443,7 +477,10 @@ impl Limits {
         if fps == 0 {
             return None;
         }
-        Some((size, safe_h264_frame_rate(size, fps)))
+        if h264 {
+            fps = safe_h264_frame_rate(size, fps);
+        }
+        Some((size, fps))
     }
 }
 
@@ -607,16 +644,19 @@ mod tests {
         DesktopOptions {
             scale,
             max_fps: None,
+            hevc: false,
         }
     }
 
     const PASS: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Passthrough,
         max_fps: None,
+        hevc: false,
     };
     const MAC: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Mac,
         max_fps: None,
+        hevc: false,
     };
 
     /// (output w, h, hz, scale, capped), (stream w, h, fps)
@@ -840,6 +880,7 @@ mod tests {
         let o = DesktopOptions {
             scale: ScalePolicy::Passthrough,
             max_fps: Some(30.0),
+            hevc: false,
         };
         assert_eq!(plan(&h, &o).unwrap().stream.fps, 30);
         // A 120 Hz panel is a display fact, not a decoder promise: the
@@ -902,6 +943,30 @@ mod tests {
             max_pixels_per_second: None,
         }]);
         assert_eq!(plan(&h, &PASS), Err(PlanError::NoCompatibleConfiguration));
+    }
+
+    #[test]
+    fn hevc_only_when_both_ends_have_it_and_it_costs_nothing() {
+        let cap = |codec: &str, width, rate| VideoCap {
+            codec: codec.into(),
+            max_width: Some(width),
+            max_height: None,
+            max_frame_rate: Some(rate),
+            max_pixels_per_second: None,
+        };
+        let ours = DesktopOptions { hevc: true, ..PASS };
+        let codec = |caps: Option<Vec<VideoCap>>, o: &DesktopOptions| {
+            let mut h = hello(r#"{"type":"hello","pixelsWide":2360,"pixelsHigh":1640,"scale":2}"#);
+            h.video_caps = caps;
+            plan(&h, o).unwrap().stream.codec
+        };
+        let both = vec![cap("h264", 4096, 60), cap("hevc", 4096, 60)];
+        assert_eq!(codec(Some(both.clone()), &ours), HEVC);
+        assert_eq!(codec(Some(both), &PASS), H264, "no encoder here");
+        assert_eq!(codec(None, &ours), H264, "the legacy contract");
+        assert_eq!(codec(Some(vec![cap("h264", 4096, 60)]), &ours), H264);
+        let small = vec![cap("h264", 4096, 60), cap("hevc", 1920, 60)];
+        assert_eq!(codec(Some(small), &ours), H264, "fewer pixels");
     }
 
     #[test]

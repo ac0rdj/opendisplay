@@ -114,6 +114,8 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         max_fps,
         bitrate,
         software_encoder,
+        no_hevc,
+        no_tiles,
         stay,
         wait,
         battery_saver,
@@ -149,7 +151,12 @@ fn run(args: RunArgs, silent: bool, logged: bool) -> Result<()> {
         receiver: None,
         display,
         resize,
-        desktop: DesktopOptions { scale, max_fps },
+        desktop: DesktopOptions {
+            scale,
+            max_fps,
+            hevc: !no_hevc,
+        },
+        tiles: !no_tiles,
         bitrate: bitrate.map(|m| (m * 1e6) as u32),
         software_encoder,
         stay,
@@ -426,12 +433,12 @@ fn probe(
     let mut enc = encoder::Encoder::new(
         &cap.gpu,
         &encoder::EncoderConfig {
+            codec: encoder::Codec::H264,
             width,
             height,
             fps: 60,
             bitrate: 8_000_000,
             prefer_software: software,
-            low_power: false,
         },
     )?;
     println!(

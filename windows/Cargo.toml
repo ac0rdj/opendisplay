@@ -1,7 +1,7 @@
 # The Windows apps: the receiver (receiver/) and the sender (sender/).
 # One lock and one target directory for all of them, like linux/.
 [workspace]
-members = ["receiver", "sender"]
+members = ["receiver", "sender", "selftest"]
 resolver = "3"
 
 # Same as linux/Cargo.toml. Was the sender's own profile, which Cargo

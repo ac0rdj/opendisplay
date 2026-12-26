@@ -559,6 +559,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "od-windows-selftest"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "od-windows-receiver",
+ "od-windows-sender",
+ "opendisplay-proto",
+ "opendisplay-session",
+ "serde_json",
+ "tracing-subscriber",
+ "windows",
+]
+
+[[package]]
 name = "od-windows-sender"
 version = "1.37.1"
 dependencies = [

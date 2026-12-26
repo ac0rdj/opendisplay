@@ -137,6 +137,16 @@ pub fn device_name(device_id: u64) -> Result<String> {
         .context("lockdown did not answer DeviceName")
 }
 
+/// As [`connect`], to the attached device with this serial number (UDID).
+pub fn connect_serial(serial: &str, port: u16) -> Result<TcpStream> {
+    let devices = list_devices()?;
+    let device = devices
+        .iter()
+        .find(|d| d.serial.eq_ignore_ascii_case(serial))
+        .with_context(|| format!("USB device {serial} is not attached"))?;
+    connect(device.device_id, port)
+}
+
 /// Open a tunnel to `port` on the device. After `Result 0` the socket is a
 /// transparent byte pipe to the receiver.
 pub fn connect(device_id: u64, port: u16) -> Result<TcpStream> {

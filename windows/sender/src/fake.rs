@@ -224,17 +224,32 @@ pub mod video {
     use super::*;
     use crate::annexb::Encoded;
     use anyhow::{Result, bail};
+    use opendisplay_session::tile_lane::{Limits, Packed};
 
     pub const SOFTWARE_MAX_FPS: u32 = 30;
 
+    #[derive(Clone, Copy, Debug)]
+    pub enum Codec {
+        H264,
+        Hevc,
+    }
+
+    /// See the real one; this desktop never turns into tiles.
+    pub enum Step {
+        Video(Vec<Encoded>),
+        Tiles(Packed),
+        Held,
+        Unchanged,
+    }
+
     #[derive(Clone, Copy)]
     pub struct EncoderConfig {
+        pub codec: Codec,
         pub width: u32,
         pub height: u32,
         pub fps: u32,
         pub bitrate: u32,
         pub prefer_software: bool,
-        pub low_power: bool,
     }
 
     pub struct Runtime;
@@ -252,7 +267,7 @@ pub mod video {
     }
 
     impl Video {
-        pub fn open(_: &str, cfg: &EncoderConfig) -> Result<Self> {
+        pub fn open(_: &str, cfg: &EncoderConfig, _: Option<Limits>) -> Result<Self> {
             SCRIPT.opens.fetch_add(1, SeqCst);
             if SCRIPT.open_fails.load(SeqCst) {
                 bail!("no DXGI output");
@@ -280,7 +295,31 @@ pub mod video {
             false
         }
 
-        pub fn encode(&mut self, idr: bool) -> Result<Vec<Encoded>> {
+        pub fn late_output(&mut self) -> Result<Vec<Encoded>> {
+            Ok(Vec::new())
+        }
+
+        pub fn needs_refinement(&self) -> bool {
+            false
+        }
+
+        pub fn refine_interval(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(8)
+        }
+
+        pub fn refine(&mut self) -> Result<Option<Packed>> {
+            Ok(None)
+        }
+
+        pub fn tile_summary(&mut self) -> Option<String> {
+            None
+        }
+
+        pub fn step(&mut self, idr: bool, _: bool, _: bool) -> Result<Step> {
+            self.encode(idr).map(Step::Video)
+        }
+
+        fn encode(&mut self, idr: bool) -> Result<Vec<Encoded>> {
             SCRIPT.encodes.fetch_add(1, SeqCst);
             if take(&SCRIPT.withhold) {
                 return Ok(Vec::new());

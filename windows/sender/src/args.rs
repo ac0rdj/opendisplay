@@ -58,6 +58,12 @@ pub struct RunArgs {
     /// Use Microsoft's software H.264 encoder instead of the GPU.
     #[arg(long)]
     pub software_encoder: bool,
+    /// Encode H.264 even for a receiver that offers HEVC.
+    #[arg(long)]
+    pub no_hevc: bool,
+    /// Send every change as video, never as lossless tiles.
+    #[arg(long)]
+    pub no_tiles: bool,
     /// Keep waiting for the receiver when its app is closed.
     #[arg(long)]
     pub stay: bool,

@@ -54,6 +54,7 @@ pub mod doctor;
 pub mod driver;
 #[cfg(windows)]
 pub mod encoder;
+pub mod hevc;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
@@ -62,6 +63,8 @@ pub mod layout;
 pub mod modes;
 pub mod monitor;
 pub mod pause;
+#[cfg(windows)]
+pub mod pictures;
 pub mod rate;
 pub mod redial;
 #[cfg(any(windows, test))]

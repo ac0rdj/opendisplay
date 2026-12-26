@@ -38,7 +38,8 @@ pub const REFINE_DELAY: Duration = Duration::from_millis(120);
 /// Raw bytes worth trying to compress, as a multiple of the budget.
 const COMPRESSION_HOPE: usize = 12;
 /// After a change that turned out too big, how many captures go straight to
-/// video. A playing video would otherwise pay for a failed attempt each frame.
+/// video: a pan or a playing video would pay for a comparison each frame.
+/// A rest ends it, so the next stroke is not held to it.
 const BACKOFF_FRAMES: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +171,7 @@ impl TileLane {
         }
         let raw = changed.len() * TILE_WIDTH * TILE_HEIGHT * 3 / 2;
         if raw > self.limits.update_bytes * COMPRESSION_HOPE {
+            self.backoff = BACKOFF_FRAMES;
             return Verdict::Video;
         }
         if link_busy {
@@ -188,6 +190,7 @@ impl TileLane {
 
     /// The next few tiles the codec left soft. Call only with the link idle.
     pub fn refine(&mut self, reference: Planes<'_>) -> Option<Packed> {
+        self.backoff = 0;
         let grid = self.grid?;
         if self.lossy_left == 0 {
             return None;
@@ -324,6 +327,12 @@ mod tests {
         );
         // The failed attempt is not repeated for a while.
         assert_eq!((0..100).take_while(|_| lane.skips()).count(), 12);
+        assert_eq!(
+            lane.offer(planes(&base), planes(&noisy), false),
+            Verdict::Video
+        );
+        lane.refine(planes(&base));
+        assert!(!lane.skips(), "a rest ends the wait");
         lane.forget();
         assert!(lane.skips());
         assert!(!lane.needs_refinement());

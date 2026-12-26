@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::core::{BOOL, Error, GUID, Interface, Result};
 
@@ -470,11 +471,28 @@ pub struct Decoder {
 impl Decoder {
     /// A decoder on `gpu` (hardware), or one on the CPU whose pictures go to `gpu` (software).
     pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
+        // SAFETY: creates a COM object on a thread whose Runtime is running (Gpu needs one).
+        let mft = unsafe { CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)? };
+        Self::with_mft(gpu, software, mft, &MFVideoFormat_H264, None)
+    }
+
+    /// An HEVC decoder on `gpu`, from Microsoft's HEVC Video Extensions if they are installed.
+    /// It wants to know the stream's size (px) beforehand. The receiver app does not offer HEVC;
+    /// the sender's self-test decodes with it.
+    pub fn hevc(gpu: &Gpu, size: (u32, u32)) -> Result<Self> {
+        Self::with_mft(gpu, false, hevc_mft()?, &MFVideoFormat_HEVC, Some(size))
+    }
+
+    fn with_mft(
+        gpu: &Gpu,
+        software: bool,
+        mft: IMFTransform,
+        format: &GUID,
+        size: Option<(u32, u32)>,
+    ) -> Result<Self> {
         // SAFETY: COM calls on a freshly created MFT; the manager pointer outlives the MFT's use
         // because Gpu outlives every Decoder (the decode thread owns both).
         unsafe {
-            let mft: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264_DECODER, None, CLSCTX_INPROC_SERVER)?;
             let attrs = mft.GetAttributes()?;
             let manager = if software {
                 None
@@ -483,7 +501,7 @@ impl Decoder {
                     Error::new(E_FAIL, "the graphics device has no video decode support")
                 })?;
                 if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
-                    return Err(Error::new(E_FAIL, "H.264 decoder MFT is not D3D11-aware"));
+                    return Err(Error::new(E_FAIL, "the decoder MFT is not D3D11-aware"));
                 }
                 Some(m)
             };
@@ -494,7 +512,10 @@ impl Decoder {
 
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, format)?;
+            if let Some((w, h)) = size {
+                input.SetUINT64(&MF_MT_FRAME_SIZE, u64::from(w) << 32 | u64::from(h))?;
+            }
             mft.SetInputType(0, &input, 0)?;
             if !software {
                 // Ask for surfaces the presenter's shader can sample; checked on the first picture.
@@ -803,6 +824,35 @@ impl Decoder {
                 i += 1;
             }
         }
+    }
+}
+
+/// The first HEVC decoder MFT that runs synchronously, as [`Decoder`] drives it.
+fn hevc_mft() -> Result<IMFTransform> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let (mut list, mut count) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0);
+    // SAFETY: on success `list` holds `count` activation objects, each taken once, in memory
+    // that is ours to free.
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            None,
+            &mut list,
+            &mut count,
+        )?;
+        let found: Vec<IMFActivate> = (0..count as usize)
+            .filter_map(|i| (*list.add(i)).take())
+            .collect();
+        CoTaskMemFree(Some(list.cast()));
+        found
+            .first()
+            .ok_or_else(|| Error::new(E_FAIL, "no HEVC decoder (HEVC Video Extensions)"))?
+            .ActivateObject()
     }
 }
 

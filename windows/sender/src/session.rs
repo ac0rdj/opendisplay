@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use opendisplay_proto::control::{CursorImg, Ping, StreamConfig};
+use opendisplay_proto::tiles;
 use opendisplay_session::sender::{SenderAction, SenderConfig, SenderEvent, SenderSession};
+use opendisplay_session::tile_lane::Limits;
 use opendisplay_session::{CloseReason, Now};
 use tracing::{debug, error, info, warn};
 
@@ -25,12 +27,7 @@ use crate::monitor::{DisplayBackend, Monitor, Rect, looks_virtual};
 use crate::pause::{Pause, Step};
 use crate::redial::{self, UsbGate};
 use crate::size::Sizing;
-use crate::video::{self, EncoderConfig, Video};
-
-/// Encoded frames allowed in the writer queue before capture waits. Frames
-/// are never dropped after encoding (that would break P-frame references);
-/// a slow link lowers the capture rate instead.
-const MAX_VIDEO_IN_FLIGHT: usize = 2;
+use crate::video::{self, Codec, EncoderConfig};
 
 #[derive(Clone)]
 pub struct Options {
@@ -41,11 +38,12 @@ pub struct Options {
     pub exit_on_close: bool,
     /// Told about state changes (the tray app shows them).
     pub status: Option<StatusFn>,
-    /// Battery saver: lower bitrate, fastest encoder preset, slower cursor
-    /// polling. (The frame-rate cap is applied through `desktop.max_fps`.)
+    /// Battery saver: lower bitrate, slower cursor polling. (The frame-rate cap is applied through `desktop.max_fps`.)
     pub power_saving: bool,
     /// How long a lost receiver keeps its display (`GRACE`).
     pub grace: Duration,
+    /// Send small changes as lossless tiles to a receiver that draws them.
+    pub tiles: bool,
     /// The display size chosen for this receiver (`size`).
     pub sizing: Sizing,
 }
@@ -112,6 +110,10 @@ enum Event {
         /// The black frame that covers the lock screen.
         black: bool,
     },
+    /// A tile message for the wire (`tile_lane`).
+    Tiles(Vec<u8>),
+    /// Input from the pen's own connection.
+    Pen(SenderAction),
     PipelineFps(f64),
     /// The pipeline's encoder is up and runs at `fps` (the software encoder
     /// caps it); sent before its first frame.
@@ -594,10 +596,11 @@ impl Pipeline {
         device_name: String,
         width: u32,
         height: u32,
+        codec: Codec,
+        tiles: Option<Limits>,
         fps: u32,
         bitrate: u32,
         software: bool,
-        low_power: bool,
         force_idr: Arc<AtomicBool>,
         in_flight: Arc<AtomicUsize>,
         screen_locked: Arc<AtomicBool>,
@@ -617,12 +620,12 @@ impl Pipeline {
                     }
                 };
                 let cfg = EncoderConfig {
+                    codec,
                     width,
                     height,
                     fps,
                     bitrate,
                     prefer_software: software,
-                    low_power,
                 };
                 let mut pause = Pause::default();
                 while !s.load(Ordering::Relaxed) {
@@ -651,9 +654,10 @@ impl Pipeline {
                         Step::Stream => {
                             // Positive evidence of an unlocked desktop.
                             screen_locked.store(false, Ordering::Relaxed);
-                            if let Err(e) = pipeline_loop(
+                            if let Err(e) = pipeline::run(
                                 &device_name,
                                 &cfg,
+                                tiles,
                                 &s,
                                 &force_idr,
                                 &in_flight,
@@ -687,118 +691,11 @@ impl Drop for Pipeline {
     }
 }
 
-fn pipeline_loop(
-    device_name: &str,
-    cfg: &EncoderConfig,
-    stop: &AtomicBool,
-    force_idr: &AtomicBool,
-    in_flight: &AtomicUsize,
-    events: &Sender<Event>,
-) -> Result<()> {
-    let mut video = Video::open(device_name, cfg)?;
-    let _ = events.send(Event::EncoderReady { fps: video.fps });
-    let opened = Instant::now();
-    let interval = Duration::from_secs_f64(1.0 / video.fps as f64);
-    let mut schedule = crate::rate::Schedule::new(interval, Instant::now());
-    let mut dirty = false;
-    let mut cap_ms = wall_ms();
-    let (mut frames, mut window) = (0u32, Instant::now());
-    let mut lock_checked = Instant::now();
-    // Since when a keyframe is owed (asked for, none out yet), and when it
-    // was last forced. An encoder may hold output back or ignore the
-    // request, and a still desktop gives no new image to push it out.
-    let mut owed: Option<Instant> = None;
-    let mut forced: Option<Instant> = None;
-    while !stop.load(Ordering::Relaxed) {
-        if lock_checked.elapsed() >= LOCK_POLL {
-            lock_checked = Instant::now();
-            if console::screen_locked() {
-                return Ok(()); // the caller pauses
-            }
-        }
-        let wait = schedule
-            .earliest()
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        if video.grab(wait.as_millis().min(50) as u32)? {
-            dirty = true;
-            cap_ms = wall_ms();
-        }
-        if !video.have_frame() {
-            if opened.elapsed() >= FIRST_IMAGE_TIMEOUT {
-                anyhow::bail!("the screen gave no image within {FIRST_IMAGE_TIMEOUT:?}");
-            }
-            continue;
-        }
-        if force_idr.swap(false, Ordering::Relaxed) && owed.is_none() {
-            owed = Some(Instant::now());
-            forced = None;
-        }
-        if owed.is_some_and(|t| t.elapsed() >= KEYFRAME_TIMEOUT) {
-            anyhow::bail!("the encoder gave no keyframe within {KEYFRAME_TIMEOUT:?}");
-        }
-        // While one is owed the held image is submitted again each frame.
-        let now = Instant::now();
-        if !(dirty || owed.is_some()) || now < schedule.earliest() {
-            continue;
-        }
-        if in_flight.load(Ordering::Relaxed) >= MAX_VIDEO_IN_FLIGHT {
-            continue; // the link is behind; encode the latest image once it drains
-        }
-        // Forced once, and again if the encoder seems to have ignored it.
-        let idr = owed.is_some() && forced.is_none_or(|t| t.elapsed() >= KEYFRAME_FORCE_AGAIN);
-        if idr {
-            forced = Some(Instant::now());
-        }
-        dirty = false;
-        schedule.took(now);
-        let out = video.encode(idr)?;
-        if video.wants_keyframe() && owed.is_none() {
-            owed = Some(Instant::now());
-            forced = None;
-        }
-        for e in out {
-            if e.idr {
-                owed = None;
-            }
-            in_flight.fetch_add(1, Ordering::Relaxed);
-            frames += 1;
-            if events
-                .send(Event::Encoded {
-                    annexb: e.annexb,
-                    idr: e.idr,
-                    cap_ms,
-                    black: false,
-                })
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-        if window.elapsed() >= Duration::from_secs(2) {
-            let _ = events.send(Event::PipelineFps(
-                frames as f64 / window.elapsed().as_secs_f64(),
-            ));
-            frames = 0;
-            window = Instant::now();
-        }
-    }
-    Ok(())
-}
-
-/// A keyframe asked of the encoder is asked again after this long, and the
-/// encoder is rebuilt (a pipeline failure) when none came out after
-/// `KEYFRAME_TIMEOUT`.
-const KEYFRAME_FORCE_AGAIN: Duration = Duration::from_millis(500);
-const KEYFRAME_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// Capture/encoder failures in a row (no keyframe between them) before the
 /// session ends with the reason.
 const MAX_PIPELINE_FAILURES: u32 = 3;
 /// Sessions in a row that end that way before the run stops.
 const MAX_CAPTURE_SESSIONS: u32 = 2;
-/// How long a new capture may go without any image of the screen.
-const FIRST_IMAGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A write that makes no progress this long ends the session (a receiver
 /// that stopped reading).
@@ -954,10 +851,21 @@ fn cursor_thread(
     }
 }
 
+/// No stream asks for more, whatever `--bitrate` says: far higher rates have
+/// crashed Macs, and the picture gains nothing.
+const MAX_BITRATE: u32 = 72_000_000;
+
+/// On the cable, 60 Mbit/s for an iPad Air: at 2360x1640 a pan then measures
+/// 50 dB, and each 10 Mbit/s more adds about 0.6 ms of USB 2 for less than
+/// 1 dB (`od-selftest encoder`).
 fn default_bitrate(w: u32, h: u32, fps: u32, usb: bool) -> u32 {
-    let bits = w as f64 * h as f64 * fps as f64 * 0.09;
-    let (lo, hi) = if usb { (8e6, 80e6) } else { (6e6, 40e6) };
-    bits.clamp(lo, hi) as u32
+    let pixels = w as f64 * h as f64 * fps as f64;
+    let (per_pixel, lo, hi) = if usb {
+        (0.26, 12e6, MAX_BITRATE as f64)
+    } else {
+        (0.09, 6e6, 40e6)
+    };
+    (pixels * per_pixel).clamp(lo, hi) as u32
 }
 
 /// Fit an existing monitor's raster inside the planned stream bounds.
@@ -1111,6 +1019,9 @@ fn connection(
     // what input lands on. Input needs that, a pipeline and no lock.
     let mut shown = false;
     let mut pipelines = 0u32;
+    let mut pen_lane: Option<PenLane> = None;
+    // `hevc` goes off when this PC's HEVC encoder turns out not to work.
+    let mut wanted = opts.desktop;
     // What the receiver shows while Windows is locked.
     let mut lock_watch = LockWatch::new(BLACK_DEADLINE);
     let mut input_released = false;
@@ -1183,7 +1094,8 @@ fn connection(
                         h.id.as_deref().unwrap_or("-"),
                         h.pv.unwrap_or(1)
                     );
-                    match desktop::plan(&h, &opts.desktop) {
+                    PenLane::update(&mut pen_lane, &h, peer, cable, &tx);
+                    match desktop::plan(&h, &wanted) {
                         Ok(p) => {
                             info!("plan: {p}");
                             // Other capabilities (a smaller decoder, say):
@@ -1299,6 +1211,15 @@ fn connection(
                         fps, plan.stream.fps, monitor.device_name
                     );
                 }
+                let codec = match plan.stream.codec {
+                    desktop::HEVC => Codec::Hevc,
+                    _ => Codec::H264,
+                };
+                let tiles = (opts.tiles
+                    && session
+                        .hello()
+                        .is_some_and(|h| h.has_feature(tiles::FEATURE)))
+                .then_some(if usb { Limits::CABLE } else { Limits::NETWORK });
                 let bitrate = opts.bitrate.unwrap_or_else(|| {
                     let b = default_bitrate(sw, sh, fps, usb);
                     if opts.power_saving {
@@ -1307,9 +1228,10 @@ fn connection(
                         b
                     }
                 });
+                let bitrate = bitrate.min(MAX_BITRATE);
                 if opts.power_saving {
                     info!(
-                        "battery saver: {fps} fps cap, {:.1} Mbit/s, fastest encoder preset",
+                        "battery saver: {fps} fps cap, {:.1} Mbit/s",
                         bitrate as f64 / 1e6
                     );
                 }
@@ -1320,6 +1242,14 @@ fn connection(
                     monitor.size().0,
                     monitor.size().1,
                     (monitor.rect.left, monitor.rect.top)
+                );
+                info!(
+                    "{codec:?}{}",
+                    if tiles.is_some() {
+                        " for big changes, lossless tiles for small ones"
+                    } else {
+                        " only: no tiles for this receiver"
+                    }
                 );
                 streaming = Some(Status::Streaming {
                     device: device_name.clone(),
@@ -1337,7 +1267,7 @@ fn connection(
                 });
                 // Announced once the encoder says what rate it really runs at.
                 let cfg = StreamConfig {
-                    codec: desktop::H264.into(),
+                    codec: plan.stream.codec.into(),
                     width: sw,
                     height: sh,
                     frames_per_second: fps,
@@ -1372,10 +1302,11 @@ fn connection(
                     monitor.device_name.clone(),
                     sw,
                     sh,
+                    codec,
+                    tiles,
                     fps,
                     bitrate,
                     opts.software_encoder,
-                    opts.power_saving,
                     force_idr.clone(),
                     in_flight.clone(),
                     screen_locked.clone(),
@@ -1399,6 +1330,14 @@ fn connection(
                     };
                 }
                 warn!("capture/encode: {why}; preparing the display again");
+                // Not one frame out of the HEVC encoder: H.264 from here on.
+                if !shown && std::mem::take(&mut wanted.hevc) {
+                    let plan = session.hello().and_then(|h| desktop::plan(h, &wanted).ok());
+                    if let Some(plan) = plan {
+                        info!("plan: {plan}");
+                        plans.hello(plan, Instant::now());
+                    }
+                }
                 plans.stopped(Instant::now() + Duration::from_millis(500) * failures);
                 Vec::new()
             }
@@ -1434,6 +1373,27 @@ fn connection(
                 }
                 Vec::new()
             }
+            Ok(Event::Tiles(payload)) => {
+                let actions = match &pipeline {
+                    Some(_) => session.push_tiles(&payload),
+                    None => Vec::new(), // of a pipeline that was stopped
+                };
+                if actions.is_empty() {
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                }
+                let out = Out::Video {
+                    keyframe: None,
+                    black: false,
+                };
+                for a in actions {
+                    if let SenderAction::Send(bytes) = a {
+                        queued.fetch_add(bytes.len(), Ordering::Relaxed);
+                        let _ = wtx.send((bytes, out));
+                    }
+                }
+                Vec::new()
+            }
+            Ok(Event::Pen(action)) => vec![action],
             // Earlier pipelines' keyframes say nothing about this one.
             Ok(Event::Shown(n)) if n != pipelines || pipeline.is_none() => Vec::new(),
             Ok(Event::Showing { black }) => {
@@ -1565,8 +1525,11 @@ fn connection(
 mod lock;
 #[cfg(all(test, not(windows)))]
 mod loopback;
+mod pen_lane;
+mod pipeline;
 mod plans;
 use lock::LockWatch;
+use pen_lane::PenLane;
 use plans::Plans;
 
 #[cfg(test)]
@@ -1581,6 +1544,7 @@ mod tests {
         let opts = DesktopOptions {
             scale: desktop::ScalePolicy::Mac,
             max_fps: None,
+            hevc: false,
         };
         desktop::plan(&h, &opts).unwrap()
     }
