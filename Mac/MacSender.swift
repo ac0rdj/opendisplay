@@ -186,6 +186,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Mac when frames neared raw size (VideoEncoder.maximumBitrate), and a
     /// per-frame cap is to be set from what normal use really produces.
     private var largestFrameThisWindow = 0
+    private var videoBytesTotal = 0
     private var dropsEncTotal = 0
     private var dropsNetTotal = 0
     private var needsKeyframe = true
@@ -1718,6 +1719,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// hello arrives: a fresh dial reaches ready before the first hello
     /// names the device.
     private func refreshDirectLinkClassification(for conn: NWConnection) {
+        defer { followLinkBitrate() }
         guard connection === conn, case .tcp = transport,
               lastHello?.device == "Mac",
               let path = conn.currentPath else {
@@ -1935,6 +1937,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         consecutiveRefusals = 0
         disconnectedSince = nil
         needsKeyframe = true   // new peer needs SPS/PPS + IDR
+        followLinkBitrate()
         tileLane?.forget()
         resetFrameRateLimiterForReconnect()
         // Announce an already-running stream before enabling frame sends on
@@ -3027,9 +3030,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
-        let requested = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : configuration.bitrate
+        let requested = bitrateOverride > 0 ? bitrateOverride * 1_000_000 : linkBitrate(for: configuration)
         #else
-        let requested = configuration.bitrate
+        let requested = linkBitrate(for: configuration)
         #endif
         // The encoder clamps too; this keeps the logged rate the real one.
         let bitrate = VideoEncoder.safeBitrate(requested)
@@ -3074,6 +3077,23 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The log line that says what a stream is encoded with. Support reads
     /// it in a user's log, and an A/B of two builds compares it.
+    /// A cable has room for the encoder's highest safe rate. While a drawing
+    /// is panned, zoomed or turned that is 5 to 7 dB better than the Wi-Fi rate
+    /// and no slower to encode (tools/encode-bench).
+    private func linkBitrate(for configuration: VideoStreamConfiguration) -> Int {
+        isWired && quality == .best ? VideoEncoder.maximumBitrate : configuration.bitrate
+    }
+
+    /// On `queue`. The link may turn from cable to Wi-Fi under a live encoder.
+    private func followLinkBitrate() {
+        guard let encoder, let configuration = activeStreamConfigurationSnapshot else { return }
+        let wanted = VideoEncoder.safeBitrate(linkBitrate(for: configuration))
+        guard wanted != baseBitrate else { return }
+        baseBitrate = wanted
+        encoder.setBitrate(wanted)
+        Log.info("bitrate now \(wanted / 1_000_000) Mbps (\(isWired ? "cable" : "network"))")
+    }
+
     static func encoderReadyLine(_ configuration: VideoStreamConfiguration, bitrate: Int,
                                  quality: StreamQuality,
                                  rateControl: VideoEncoder.RateControl) -> String {
@@ -3337,6 +3357,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             var framed = Data("{\"cap\":\(capturedAtMs),\"snd\":\(sndMs)}".utf8)
             framed.append(frame.data)
             self.largestFrameThisWindow = max(self.largestFrameThisWindow, frame.data.count)
+            self.videoBytesTotal += frame.data.count
             self.sendFramedOnQueue(framed)
         }
         switch submission {
@@ -3746,9 +3767,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// For `--selftest`.
     var lastCapture: CVPixelBuffer? { queue.sync { lastPixelBuffer } }
+    var videoBytes: Int { queue.sync { videoBytesTotal } }
     var tileSummary: String? { queue.sync { tileLane?.takeSummary() } }
 
+    /// `--selftest` runs over loopback but measures the cable's settings.
+    var actsWired = false
+
     private var isWired: Bool {
+        if actsWired { return true }
         if case .usb = transport { return true }
         return currentPathDirectLink
     }

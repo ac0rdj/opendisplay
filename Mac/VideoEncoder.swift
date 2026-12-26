@@ -144,6 +144,7 @@ final class VideoEncoder {
         /// this table exactly once, under the lock, and only then runs.
         var pending: [UInt64: PendingFrame] = [:]
         var nextFrameID: UInt64 = 0
+        var clock = EncoderClock()
         /// The pending frames that count against `maxInFlight`.
         var inFlight = 0
         var failureRun = FailureRun()
@@ -323,7 +324,7 @@ final class VideoEncoder {
             let status = VTCompressionSessionEncodeFrame(
                 state.session,
                 imageBuffer: pixelBuffer,
-                presentationTimeStamp: pts,
+                presentationTimeStamp: state.clock.tell(pts),
                 duration: .invalid,
                 frameProperties: forceKeyframe ? Self.forceKeyframeProperties : nil,
                 infoFlagsOut: nil

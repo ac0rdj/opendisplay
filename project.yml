@@ -173,6 +173,7 @@ targets:
       - Mac/Log.swift
       - Mac/LogPolicies.swift
       - Mac/VideoEncoder.swift
+      - Mac/EncoderClock.swift
       - Mac/MacSender.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift

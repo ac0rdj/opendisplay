@@ -25,6 +25,7 @@ final class SelfTest {
     private nonisolated(unsafe) var ghost = GhostInk()
     private nonisolated(unsafe) var delays: [Double] = []
     private nonisolated(unsafe) var tileUpdates = 0
+    private nonisolated(unsafe) var frameAges: [Double] = []
     private nonisolated(unsafe) var videoFrames = 0
     private nonisolated(unsafe) var ghostShown = 0, ghostAsked = 0
 
@@ -71,6 +72,7 @@ final class SelfTest {
         let port = NWEndpoint.Port(rawValue: other == 0 ? Self.port : other)!
         sender = MacSender(transport: .tcp(.hostPort(host: "127.0.0.1", port: port)),
                            name: "Self test", mode: .extend, displaySerial: 0x5E1F)
+        sender.actsWired = !UserDefaults.standard.bool(forKey: "asNetwork")
         try? await sender.start()
         guard await wait(12, { self.sender.virtualDisplayID != 0 && (other != 0 || self.videoFrames > 0) }) else {
             check(false, "a picture arrives"); return 1
@@ -98,6 +100,7 @@ final class SelfTest {
 
         await strokes()
         await navigation(canvas)
+        await motion(canvas)
         await exactness()
         report(canvas)
         canvas.close()
@@ -122,7 +125,8 @@ final class SelfTest {
         r.helloFeatures = [TileStream.helloFeature]
         r.offersPenLane = true
         r.setPanel(pixelsWide: Int(Self.picture.width), pixelsHigh: Int(Self.picture.height), scale: 2, displayMaxFrameRate: hz)
-        r.onDecodedFrame = { [weak self] buffer, _ in
+        r.onDecodedFrame = { [weak self] buffer, captureMs in
+            if let captureMs { self?.lock.withLock { self?.frameAges.append(Date().timeIntervalSince1970 * 1000 - captureMs) } }
             self?.changed { $0.setVideoFrame(buffer) }
             self?.videoFrames += 1
         }
@@ -212,6 +216,25 @@ final class SelfTest {
         check(canvas.gesturesOverlapped, "pan, zoom and turn overlap")
     }
 
+    /// The whole canvas moves, as in a pan, zoom or turn: all of it is video.
+    private func motion(_ canvas: TestCanvas) async {
+        lock.withLock { frameAges = [] }
+        let bytes = sender.videoBytes
+        let begin = CACurrentMediaTime()
+        while case let t = CACurrentMediaTime() - begin, t < 3 {
+            canvas.shift(to: CGPoint(x: 200 * sin(t * 4), y: 120 * sin(t * 3)))
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        let ages = lock.withLock { frameAges }.sorted()
+        let mbps = Double(sender.videoBytes - bytes) * 8 / 3e6
+        canvas.shift(to: .zero)
+        guard ages.count > 10 else { return check(false, "the canvas moves") }
+        say(String(format: "whole canvas moving: %.0f frames/s, capture -> decoded p50 %.1f ms, p95 %.1f ms, max %.1f ms, %.0f Mbps",
+                   Double(ages.count) / 3, ages[ages.count / 2], ages[ages.count * 95 / 100], ages.last!, mbps))
+        check(ages.count > 150, "a moving canvas keeps its frame rate")
+        check(mbps < 100, "motion after a rest stays near the set bitrate")
+    }
+
     /// Once still, the received picture must equal the captured one.
     private func exactness() async {
         try? await Task.sleep(for: .seconds(2))
@@ -282,6 +305,7 @@ private final class TestCanvas {
     }
 
     func close() { panel.orderOut(nil) }
+    func shift(to p: CGPoint) { view.offset = p; view.needsDisplay = true }
 
     /// Draws by itself, so a receiver has something moving to show.
     /// Reports gestures as they arrive.
@@ -307,6 +331,7 @@ private final class TestCanvas {
         var inputMs: [Double] = []
         var pan = CGPoint.zero, zoom = 1.0, turn = 0.0, order = ""
         private var strokes: [[CGPoint]] = []
+        var offset = CGPoint.zero
 
         override var isFlipped: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -351,6 +376,7 @@ private final class TestCanvas {
         override func draw(_ dirty: NSRect) {
             NSColor(white: 0.96, alpha: 1).setFill()
             dirty.fill()
+            if offset != .zero { NSGraphicsContext.current?.cgContext.translateBy(x: offset.x, y: offset.y) }
             let text = "The quick brown fox jumps over the lazy dog 0123456789 " as NSString
             let font: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.lightGray]
             for row in Int(dirty.minY / 40)...Int(dirty.maxY / 40) {
