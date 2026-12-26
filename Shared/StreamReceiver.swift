@@ -85,6 +85,10 @@ final class StreamReceiver: ObservableObject {
     @Published private(set) var macInputFeatures: Set<String> = []
     /// System actions from the most recent `welcome.actions`, in the Mac's order.
     @Published private(set) var macActions: [String] = []
+    /// The key strip's buttons for the app in front on the computer.
+    @Published private(set) var stripActions = HostAction.usualStrip
+    /// False where a line drawn ahead of the app's own would be wrong (3D).
+    @Published private(set) var allowsInstantInk = true
 
     /// True when the connected Mac understands pencil/proximity wire messages.
     var macSupportsPencilWire: Bool { macProtocolVersion >= WireProtocol.pencilWireVersion }
@@ -1054,6 +1058,13 @@ final class StreamReceiver: ObservableObject {
                 let msg = "OpenDisplay on the connecting computer is too old for this \(deviceKind) app. Update it there to reconnect."
                 DispatchQueue.main.async { self.peerSignal = .updateMac(message: msg) }
             }
+        case HostAction.stripType:
+            let actions = (obj["actions"] as? [String] ?? []).compactMap(HostAction.init(rawValue:))
+            let ink = obj["ink"] as? Bool ?? true
+            DispatchQueue.main.async {
+                self.stripActions = actions.isEmpty ? HostAction.usualStrip : actions
+                self.allowsInstantInk = ink
+            }
         case "touchRegions":
             let rects: (Any?) -> [CGRect] = { value in
                 (value as? [[NSNumber]] ?? []).compactMap { v in
@@ -1428,9 +1439,10 @@ final class StreamReceiver: ObservableObject {
 
     /// Two-finger scroll: dx/dy in video pixels (natural-scrolling sign).
     /// `phase` (PROTOCOL.md 6.1) only when `macSupportsScrollPhase`.
-    func sendScroll(dx: Double, dy: Double, phase: String? = nil) {
+    func sendScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil) {
         var msg: [String: Any] = ["type": "scroll", "dx": dx, "dy": dy]
         if let phase { msg["phase"] = phase }
+        if let fingers { msg["fingers"] = fingers }
         sendControl(msg)
     }
 
@@ -2172,6 +2184,8 @@ final class StreamReceiver: ObservableObject {
                 self.macProtocolVersion = WireProtocol.assumedWhenAbsent
                 self.macInputFeatures = []
                 self.macActions = []
+                self.stripActions = HostAction.usualStrip
+                self.allowsInstantInk = true
             }
         }
         if !value { setStatus("Ready to connect") }

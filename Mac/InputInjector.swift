@@ -81,6 +81,9 @@ final class InputInjector {
     /// queue. Recursive: some entry points use each other.
     private let lock = NSRecursiveLock()
     private var heldActions = HeldActions()
+    /// Control is down only because the eraser is.
+    private var controlErases = false
+    private var pressed: [HostAction: HostActionKeys.Stroke] = [:]
 
     /// A HostAction from the iPad's gestures, Pencil buttons or key strip.
     func handleAction(_ action: HostAction, phase: HostAction.Phase) {
@@ -108,6 +111,7 @@ final class InputInjector {
     func releaseEverything() {
         lock.lock(); defer { lock.unlock() }
         for action in heldActions.held { handleAction(action, phase: .up) }
+        controlErases = false
         if penDown {
             penDown = false
             postTabletPoint(phase: .up, x: nil, y: nil, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0)
@@ -116,11 +120,31 @@ final class InputInjector {
     }
 
     private func postKey(_ action: HostAction, down: Bool) {
-        guard let stroke = HostActionKeys.stroke(for: action),
+        // Let go of the key that was pressed, whatever app is in front by now.
+        let stroke = down ? FrontApp.shared.profile.stroke(for: action) : pressed.removeValue(forKey: action)
+        if down { pressed[action] = stroke }
+        guard let stroke,
               let event = CGEvent(keyboardEventSource: source, virtualKey: stroke.key, keyDown: down) else { return }
         // A modifier's own release no longer carries its flag.
         let own: CGEventFlags = down || !HostActionKeys.isModifier(action) ? stroke.flags : []
         event.flags = own.union(heldActions.flags)
+        let modifiers = FrontApp.shared.profile.needsRealModifiers && !HostActionKeys.isModifier(action)
+            ? HostActionKeys.modifiers(in: stroke.flags.subtracting(modifiersNow)) : []
+        var flags = heldActions.flags
+        if down {
+            for m in modifiers { flags.formUnion(m.flags); postModifier(m.key, down: true, flags: flags) }
+        }
+        event.post(tap: .cghidEventTap)
+        if !down {
+            flags.formUnion(stroke.flags)
+            for m in modifiers.reversed() { flags.subtract(m.flags); postModifier(m.key, down: false, flags: flags) }
+        }
+    }
+
+    /// `flags` is what stays down after it, as a keyboard reports.
+    private func postModifier(_ key: CGKeyCode, down: Bool, flags: CGEventFlags) {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { return }
+        event.flags = flags
         event.post(tap: .cghidEventTap)
     }
 
@@ -214,7 +238,8 @@ final class InputInjector {
     /// Scroll events take points, so convert via the display's pixel scale.
     /// `phase` is the wire's optional `scroll.phase`; with it the events carry
     /// trackpad scroll and momentum phases (see ScrollPhaser).
-    func handleScroll(dx: Double, dy: Double, phase: String? = nil) {
+    /// `fingers` is how many are on the glass, for apps where that matters.
+    func handleScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil) {
         // CGDisplayPixelsWide answers in points for a HiDPI mode; only the
         // mode knows the real pixels. Off by two, the canvas outran the fingers.
         let mode = CGDisplayCopyDisplayMode(displayID)
@@ -229,6 +254,8 @@ final class InputInjector {
             return
         }
         gestureQueue.async { [self] in
+            // Once per gesture: its momentum belongs to the same fingers.
+            if phase == "began" { scrollHoldsShift = fingers == 2 && FrontApp.shared.profile.panHoldsShift }
             for e in scrollSmoother.receive(phase: phase, dx: dx / scale, dy: dy / scale) { postScroll(e) }
             if !scrollSmoother.isIdle { startScrollTick() }
         }
@@ -249,6 +276,7 @@ final class InputInjector {
     // in flight), and closing either on disconnect must not race the stream.
     private let gestureQueue = DispatchQueue(label: "input.gesture", qos: .userInteractive)
     private var scrollSmoother: ScrollSmoother
+    private var scrollHoldsShift = false
     private var scrollTick: DispatchSourceTimer?
     private var lastScrollTick: TimeInterval = 0
 
@@ -362,6 +390,7 @@ final class InputInjector {
     /// `rotation` is degrees since the previous message (NSEvent.rotation
     /// semantics); `phase` is began, changed, ended or cancelled.
     func handleRotate(phase: String, rotation: Double) {
+        if phase == "began" || phase == "changed", FrontApp.shared.profile.ignoresTurn { return }
         gestureQueue.async { [self] in applyRotate(phase: phase, rotation: rotation) }
     }
 
@@ -398,7 +427,13 @@ final class InputInjector {
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(e.scrollPhase))
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(e.momentumPhase))
+        // Pressed for this event only: held for the whole gesture, a pinch or a
+        // pen stroke in the middle of it would get Shift too.
+        lock.lock(); defer { lock.unlock() }
+        let shift = scrollHoldsShift && (dx != 0 || dy != 0) && !modifiersNow.contains(.maskShift)
+        if shift { postKey(.shift, down: true); event.flags.insert(.maskShift) }
         event.post(tap: .cghidEventTap)
+        if shift { postKey(.shift, down: false) }
     }
 
     func handleProximity(entering: Bool, x: Double, y: Double, tool: PencilTool = .pen) {
@@ -420,7 +455,8 @@ final class InputInjector {
         currentProbeID = probeID
         defer { currentProbeID = nil }
         let p = screenPoint(nx: x, ny: y)
-        switchTool(to: tool, at: p)
+        let erasesWithControl = tool == .eraser && FrontApp.shared.profile.erasesWithControl
+        switchTool(to: erasesWithControl ? .pen : tool, at: p)
         if phase == "down", !inRange {
             setProximity(entering: true, at: p)
         }
@@ -432,6 +468,17 @@ final class InputInjector {
 
         switch phase {
         case "down":
+            // An iPad without hover jumps from stroke to stroke. Blender begins
+            // a stroke where the last move left the pointer, and would join the two.
+            let from = currentCursor()
+            if hypot(from.x - p.x, from.y - p.y) > 0.5 {
+                postTabletPoint(phase: .hover, x: x, y: y, pressure: 0,
+                                tiltX: tiltX, tiltY: tiltY, rotation: degrees)
+            }
+            if erasesWithControl, !heldActions.held.contains(.control) {
+                controlErases = true
+                handleAction(.control, phase: .down)
+            }
             postTabletPoint(phase: .down, x: x, y: y, pressure: pressure,
                             tiltX: tiltX, tiltY: tiltY, rotation: degrees)
             penDown = true
@@ -459,6 +506,10 @@ final class InputInjector {
                             tiltX: tiltX, tiltY: tiltY, rotation: degrees)
         default:
             return
+        }
+        if controlErases, !penDown {
+            controlErases = false
+            handleAction(.control, phase: .up)
         }
     }
 

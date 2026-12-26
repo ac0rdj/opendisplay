@@ -178,6 +178,7 @@ targets:
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
       - Mac/HostActionKeys.swift
+      - Mac/AppProfile.swift
       - Mac/ScrollDirectionGuard.swift
       - Mac/PenLaneClient.swift
       - Mac/TileLane.swift

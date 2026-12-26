@@ -15,19 +15,20 @@ import Network
 final class SelfTest {
     private static let port: UInt16 = 19200
     private static let picture = CGSize(width: 2360, height: 1640)   // iPad Air 5
-    private var receiver: StreamReceiver!
-    private var sender: MacSender!
+    var receiver: StreamReceiver!
+    var sender: MacSender!
     private var canvas: TestCanvas?
     private var failures: [String] = []
 
-    private let lock = NSLock()
-    private nonisolated(unsafe) var remote = RemotePicture()
-    private nonisolated(unsafe) var ghost = GhostInk()
-    private nonisolated(unsafe) var delays: [Double] = []
-    private nonisolated(unsafe) var tileUpdates = 0
-    private nonisolated(unsafe) var frameAges: [Double] = []
-    private nonisolated(unsafe) var videoFrames = 0
-    private nonisolated(unsafe) var ghostShown = 0, ghostAsked = 0
+    let lock = NSLock()
+    nonisolated(unsafe) var remote = RemotePicture()
+    nonisolated(unsafe) var ghost = GhostInk()
+    nonisolated(unsafe) var delays: [Double] = []
+    nonisolated(unsafe) var tileUpdates = 0
+    nonisolated(unsafe) var frameAges: [Double] = []
+    nonisolated(unsafe) var videoFrames = 0
+    nonisolated(unsafe) var recording: FileHandle?
+    nonisolated(unsafe) var ghostShown = 0, ghostAsked = 0
 
     static func run() -> Never {
         let app = NSApplication.shared
@@ -41,8 +42,8 @@ final class SelfTest {
         exit(1)
     }
 
-    private func say(_ s: String) { print(s); fflush(stdout) }
-    private func check(_ ok: Bool, _ what: String) {
+    func say(_ s: String) { print(s); fflush(stdout) }
+    func check(_ ok: Bool, _ what: String) {
         say("\(ok ? "ok  " : "FAIL") \(what)")
         if !ok { failures.append(what) }
     }
@@ -81,6 +82,11 @@ final class SelfTest {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == sender.virtualDisplayID
         }) else { check(false, "virtual screen"); return 1 }
         say("display \(Int(screen.frame.width))x\(Int(screen.frame.height)) pt at \(screen.maximumFramesPerSecond) Hz")
+        if let app = UserDefaults.standard.string(forKey: "selftestApp") {
+            await drawInApp(app, on: screen)
+            say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
+            return failures.isEmpty ? 0 : 1
+        }
         let canvas = TestCanvas(on: screen)
         self.canvas = canvas
         // Let the canvas appear and the picture settle and sharpen.
@@ -103,11 +109,13 @@ final class SelfTest {
         await motion(canvas)
         await exactness()
         report(canvas)
+        await abuse(canvas)
+        say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
         canvas.close()
         return failures.isEmpty ? 0 : 1
     }
 
-    private func wait(_ seconds: Double, _ ready: () -> Bool) async -> Bool {
+    func wait(_ seconds: Double, _ ready: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if ready() { return true }
@@ -131,6 +139,7 @@ final class SelfTest {
             self?.videoFrames += 1
         }
         r.onTiles = { [weak self] update in
+            self?.record(update)
             self?.changed { $0.apply(update) }
             if !update.refinement { self?.tileUpdates += 1 }
         }
@@ -167,14 +176,15 @@ final class SelfTest {
         }
     }
 
-    private func sample(_ phase: String, x: Double, y: Double) {
+    func sample(_ phase: String, x: Double, y: Double, pressure: Double = 0.6, tool: PencilTool = .pen) {
         let now = CACurrentMediaTime()
+        record(phase, x: x, y: y, pressure: pressure)
         lock.withLock {
             let p = CGPoint(x: x * (Self.picture.width - 1), y: y * (Self.picture.height - 1))
             remote.read { read in
                 switch phase {
-                case "down": ghost.begin(at: p, time: now, read: read)
-                case "move": ghost.add(p, time: now, read: read)
+                case "down": ghost.begin(at: p, time: now, pressure: pressure, read: read)
+                case "move": ghost.add(p, time: now, pressure: pressure, read: read)
                 default: ghost.end()
                 }
             }
@@ -183,8 +193,8 @@ final class SelfTest {
                 if ghost.ink(at: now, tip: p) != nil { ghostShown += 1 }
             }
         }
-        receiver.sendPencil(phase: phase, x: x, y: y, pressure: phase == "up" ? 0 : 0.6, azimuth: 1, altitude: 0.9,
-                            rotation: 0.5, tool: .pen)
+        receiver.sendPencil(phase: phase, x: x, y: y, pressure: phase == "up" ? 0 : pressure, azimuth: 1, altitude: 0.9,
+                            rotation: 0.5, tool: tool)
     }
 
     /// Pan, zoom and turn in one gesture, as two fingers do.
@@ -265,7 +275,51 @@ final class SelfTest {
         say("picture updates while drawing: \(tileUpdates) tiles, \(videoFrames) video frames")
         say("instant ink ready for \(ghostAsked == 0 ? 0 : ghostShown * 100 / ghostAsked)% of moves")
         if let tiles = sender.tileSummary { say("last seconds, " + tiles) }
-        say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
+    }
+
+    /// What a hurried hand does, and a cable that comes out mid-stroke.
+    private func abuse(_ canvas: TestCanvas) async {
+        func pause(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        canvas.resetPen()
+        for i in 0..<40 {
+            let x = 0.2 + Double(i % 8) * 0.07, y = 0.2 + Double(i / 8) * 0.1
+            sample("down", x: x, y: y); await pause(4)
+            sample("up", x: x, y: y); await pause(25)
+        }
+        await pause(300)
+        check(canvas.downs == 40 && canvas.ups == 40, "40 quick dots: \(canvas.downs) down, \(canvas.ups) up")
+
+        canvas.resetPen()
+        for i in 0...200 {
+            sample(i == 0 ? "down" : "move", x: 0.2 + Double(i) / 400, y: 0.5, pressure: Double(i) / 200); await pause(4)
+        }
+        sample("up", x: 0.7, y: 0.5)
+        await pause(200)
+        let got = canvas.pressures
+        check(got.count == 201 && zip(got, 0...200).allSatisfy { abs($0 - Double($1) / 200) < 0.01 },
+              "a pressure ramp arrives step by step (\(Set(got).count) levels of 201)")
+
+        canvas.resetPen(); canvas.resetGestures()
+        for i in 0...60 { sample(i == 0 ? "down" : "move", x: 0.3 + Double(i) / 200, y: 0.6); await pause(4) }
+        sample("up", x: 0.6, y: 0.6)
+        receiver.sendScroll(dx: 0, dy: 0, phase: "began")
+        for _ in 0..<60 { receiver.sendScroll(dx: 4, dy: 2, phase: "changed"); await pause(4) }
+        receiver.sendScroll(dx: 0, dy: 0, phase: "ended")
+        await pause(400)
+        check(abs(canvas.pan.x - 120) < 3 && canvas.ups == 1, "a pan right after the pen lifts arrives whole (\(Int(canvas.pan.x)) of 120 pt)")
+
+        canvas.resetPen()
+        for i in 0...60 { sample(i == 0 ? "down" : "move", x: 0.3 + Double(i) / 200, y: 0.7); await pause(4) }
+        var began = CACurrentMediaTime()
+        receiver.stop()
+        let released = await wait(5) { canvas.ups == 1 }
+        check(released, String(format: "pulled mid-stroke: the pen is let go after %.0f ms", (CACurrentMediaTime() - began) * 1000))
+        await pause(1000)
+        let frames = videoFrames
+        began = CACurrentMediaTime()
+        receiver.start(port: Self.port)
+        let back = await wait(15) { self.videoFrames > frames }
+        check(back, String(format: "plugged back in: a picture after %.1f s", CACurrentMediaTime() - began))
     }
 }
 
@@ -319,6 +373,9 @@ private final class TestCanvas {
             try? await Task.sleep(for: .milliseconds(8))
         }
     }
+    var downs: Int { view.downs }
+    var ups: Int { view.ups }
+    func resetPen() { view.downs = 0; view.ups = 0; view.pressures = [] }
     func resetGestures() { view.pan = .zero; view.zoom = 1; view.turn = 0; view.order = "" }
     func median(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.sorted()[v.count / 2] }
 
@@ -326,7 +383,7 @@ private final class TestCanvas {
     private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
     private final class InkView: NSView {
-        var foreign = 0
+        var foreign = 0, downs = 0, ups = 0
         var samples = 0, pressures: [Double] = [], sawTilt = false, sawRotation = false
         var inputMs: [Double] = []
         var pan = CGPoint.zero, zoom = 1.0, turn = 0.0, order = ""
@@ -347,7 +404,7 @@ private final class TestCanvas {
         }
 
         override func mouseDown(with event: NSEvent) {
-            note(event)
+            note(event); downs += 1
             strokes.append([convert(event.locationInWindow, from: nil)])
         }
 
@@ -364,7 +421,7 @@ private final class TestCanvas {
                                    width: abs(from.x - p.x), height: abs(from.y - p.y)).insetBy(dx: -6, dy: -6))
         }
 
-        override func mouseUp(with event: NSEvent) { note(event) }
+        override func mouseUp(with event: NSEvent) { note(event); ups += 1 }
 
         override func scrollWheel(with event: NSEvent) {
             pan.x += event.scrollingDeltaX; pan.y += event.scrollingDeltaY

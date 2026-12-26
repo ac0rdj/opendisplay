@@ -11,6 +11,9 @@ enum HostAction: String, CaseIterable {
     case deselect, copy, paste, save, delete, escape
 
     static let messageType = "action"
+    /// Sender to receiver: the `actions` for the app in front. Empty: the usual.
+    static let stripType = "strip"
+    static let usualStrip: [HostAction] = [.undo, .redo, .shift, .option, .command, .pan, .brushLarger, .brushSmaller]
     /// `welcome.input` entry.
     static let feature = "action"
 

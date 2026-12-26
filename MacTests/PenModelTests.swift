@@ -74,6 +74,44 @@ final class PenModelTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(ink.points.last).x, 310)
     }
 
+    /// Clip Studio's crosshair: four dashes and a dot that move with the pen.
+    private func drawUnderACrosshair(inkOffset: Int, inks: Bool) -> (ghost: GhostInk, now: Double, tip: CGPoint) {
+        let grey = YCbCr(y: 60, cb: 128, cr: 128)
+        var g = GhostInk(), inkTo = -1000, cursor = -1000, now = 0.0
+        let read: GhostInk.Reader = { [paper, red] x, y in
+            let dx = abs(x - cursor), dy = abs(y - 50)
+            if (dy <= 1 && (11...20).contains(dx)) || (dx <= 1 && (11...20).contains(dy)) || dx + dy == 0 { return grey }
+            return inks && x >= 100 && x <= inkTo && abs(y - 50 - inkOffset) <= 1 ? red : paper
+        }
+        for i in 0..<120 {
+            now = Double(i) * 0.004
+            let p = CGPoint(x: 100 + i * 3, y: 50)
+            if i == 0 { g.begin(at: p, time: now, read: read) } else { g.add(p, time: now, read: read) }
+            if i % 4 == 0 {
+                cursor = 100 + (i - 5) * 3
+                inkTo = 100 + (i - 13) * 3
+                g.pictureChanged(at: now, read: read)
+            }
+        }
+        return (g, now, CGPoint(x: 100 + 119 * 3, y: 50))
+    }
+
+    func testTheAppsCursorIsNotInk() {
+        var (g, now, tip) = drawUnderACrosshair(inkOffset: 0, inks: false)
+        XCTAssertNil(g.ink(at: now, tip: tip))
+        XCTAssertEqual(g.takeInkDelays(), [])
+    }
+
+    func testInkIsFoundUnderTheAppsCursor() throws {
+        // The second as smoothing leaves it: a little beside the pen's path.
+        for offset in [0, 2] {
+            var (g, now, tip) = drawUnderACrosshair(inkOffset: offset, inks: true)
+            XCTAssertEqual(try XCTUnwrap(g.ink(at: now, tip: tip)).colour, red, "offset \(offset)")
+            let d = g.takeInkDelays().sorted()
+            XCTAssertEqual(d[d.count / 2], 0.052, accuracy: 0.006, "offset \(offset)")
+        }
+    }
+
     func testWidthFollowsPressure() throws {
         var w = BrushWidth()
         XCTAssertNil(w.width(at: 0.5))
@@ -112,6 +150,18 @@ final class PenModelTests: XCTestCase {
         XCTAssertEqual(h.flags, [.maskShift, .maskAlternate])   // Space is no modifier
         XCTAssertTrue(h.release(.shift)); XCTAssertFalse(h.release(.shift))
         for a in HostAction.allCases where a != .rightClick { XCTAssertNotNil(HostActionKeys.stroke(for: a), "\(a)") }
+    }
+
+    func testBlenderGetsItsOwnGesturesAndKeys() {
+        let blender = AppProfile.of("org.blenderfoundation.blender")
+        XCTAssertTrue(blender.panHoldsShift); XCTAssertTrue(blender.ignoresTurn)
+        XCTAssertNil(blender.stroke(for: .pan))   // Space would play the timeline
+        XCTAssertEqual(blender.stroke(for: .undo), HostActionKeys.stroke(for: .undo))
+        XCTAssertEqual(HostActionKeys.modifiers(in: [.maskCommand, .maskShift]).map(\.key), [56, 55])
+        for a in blender.strip ?? [] { XCTAssertNotNil(blender.stroke(for: a), "\(a)") }
+        let other = AppProfile.of("jp.co.celsys.CLIPSTUDIOPAINT")
+        XCTAssertFalse(other.panHoldsShift); XCTAssertNil(other.strip)
+        XCTAssertEqual(other.stroke(for: .pan), HostActionKeys.stroke(for: .pan))
     }
 
     func testAFlippedPanIsSentTheOtherWay() {

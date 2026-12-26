@@ -3,7 +3,6 @@ import UIKit
 /// The buttons beside a pen display: undo, held Shift, brush size. Floats over
 /// the picture; drag it by the grip, and it keeps to the nearer side.
 final class KeyStripView: UIView {
-    static let actions: [HostAction] = [.undo, .redo, .shift, .option, .command, .pan, .brushLarger, .brushSmaller]
     private static let positionKey = "keyStripPosition"
     private static let sideKey = "keyStripOnRight"
     private static let foldedKey = "keyStripFolded"
@@ -33,7 +32,17 @@ final class KeyStripView: UIView {
         size(grip)
         stack.addArrangedSubview(grip)
 
-        for action in Self.actions {
+        show(HostAction.usualStrip)
+    }
+
+    /// The buttons for the app in front. Held keys are let go first: their
+    /// button may be about to disappear.
+    func show(_ actions: [HostAction]) {
+        guard actions != buttons.map(\.0) else { return }
+        releaseAll()
+        for (_, button) in buttons { button.removeFromSuperview() }
+        buttons = []
+        for action in actions {
             let button = UIButton(type: .system)
             button.setImage(UIImage(systemName: action.symbol), for: .normal)
             button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 19, weight: .medium), forImageIn: .normal)

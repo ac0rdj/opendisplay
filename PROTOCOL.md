@@ -1139,6 +1139,13 @@ strip asks for a shortcut: `{"type":"action","action":<name>,"phase":"tap"|"down
   `escape`. A sender ignores names it does not know.
 * `down` and `up` hold a key. The sender MUST release held keys when the
   session ends.
+* **The app in front.** After `welcome`, and whenever it changes, the sender may
+  send `{"type":"strip","actions":[<name>...],"ink":<bool>}`: the shortcuts worth
+  a button in that app, and whether the receiver may draw a pen line ahead of
+  the app's own. Empty `actions` means the receiver's usual ones. A receiver
+  skips names it does not know.
+* **Fingers.** `scroll` may carry `fingers` (1 or 2). A 3D app orbits with one
+  finger and pans with two. Without it the sender scrolls as before.
 
 ## 7. Coordinate spaces and units
 
@@ -1365,3 +1372,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-12-03 | Additive: ProRes frames for receivers that announce `hello.features` `"proresLT"` (section 5.4; `streamConfig.codec` keeps naming the Annex B codec it may switch to); `pencil.pred` for predicted stylus samples (6.1) |
 | 2026-12-03 | Additive: the audio side channel (6.10, `hello.audioPort`/`audioToken`) and receiver brightness (6.9, `hello.brightness`, `brightness`) |
 | 2026-12-26 | Additive: lossless tiles (6.11), the pen lane (6.12), `action` (6.13) |
+| 2026-12-27 | Additive: `strip`, `scroll.fingers` (6.13) |

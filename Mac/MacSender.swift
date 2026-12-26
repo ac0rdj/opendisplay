@@ -187,6 +187,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// per-frame cap is to be set from what normal use really produces.
     private var largestFrameThisWindow = 0
     private var videoBytesTotal = 0
+    private var stripObserver: NSObjectProtocol?
     private var dropsEncTotal = 0
     private var dropsNetTotal = 0
     private var needsKeyframe = true
@@ -2916,7 +2917,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         case "scroll":
             if let dx = obj["dx"] as? Double, let dy = obj["dy"] as? Double {
-                inputInjector?.handleScroll(dx: dx, dy: dy, phase: obj["phase"] as? String)
+                inputInjector?.handleScroll(dx: dx, dy: dy, phase: obj["phase"] as? String,
+                                            fingers: obj["fingers"] as? Int)
             }
         case "magnify":
             if let phase = obj["phase"] as? String {
@@ -3644,6 +3646,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let input = InputFeature.sender.map { "\"\($0)\"" }.joined(separator: ",")
         let actions = SystemAction.allCases.map { "\"\($0.rawValue)\"" }.joined(separator: ",")
         sendJSONFrame("{\"type\":\"\(WireMessage.welcome)\",\"pv\":\(WireProtocol.version),\"min\":\(WireProtocol.minSupportedPeer),\"input\":[\(input)],\"actions\":[\(actions)]}")
+        sendStrip()
+        if stripObserver == nil {
+            stripObserver = NotificationCenter.default.addObserver(forName: FrontApp.changed, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.sendStrip() }
+            }
+        }
+    }
+
+    /// The shortcuts that make sense in the app in front (PROTOCOL.md 6.13).
+    private func sendStrip() {
+        let profile = FrontApp.shared.profile
+        let names = (profile.strip ?? []).map { "\"\($0.rawValue)\"" }.joined(separator: ",")
+        sendJSONFrame("{\"type\":\"\(HostAction.stripType)\",\"actions\":[\(names)],\"ink\":\(profile.allowsInstantInk)}")
     }
 
     /// Announce the operating point before video. Legacy receivers ignore the

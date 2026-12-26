@@ -70,11 +70,12 @@ final class PencilOverlay {
 
     // MARK: Pen (main thread)
 
-    /// A real sample, normalized to the picture.
-    func pen(_ phase: String, x: Double, y: Double, pressure: Double, time: TimeInterval) {
+    /// A real sample, normalized to the picture. `inks` is false in apps where
+    /// a line drawn ahead would be wrong; the fast pen path stays on there.
+    func pen(_ phase: String, x: Double, y: Double, pressure: Double, time: TimeInterval, inks: Bool = true) {
         setActive()
         lock.lock(); defer { lock.unlock() }
-        guard let size = picture.size, PencilSettings.isOn(PencilSettings.instantInkKey) else { return }
+        guard inks || penDown, let size = picture.size, PencilSettings.isOn(PencilSettings.instantInkKey) else { return }
         let point = CGPoint(x: x * Double(size.width - 1), y: y * Double(size.height - 1))
         picture.read { read in
             switch phase {
