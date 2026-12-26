@@ -64,13 +64,70 @@ final class InputInjector {
     /// nothing would then give the pointer back.
     private let pointerHandoff: PointerHandoff?
 
-    init(displayID: CGDirectDisplayID, pointerHandoff: PointerHandoff?) {
+    /// `steadyLink`: a cable, where scroll messages do not bunch up, so the
+    /// canvas need not trail the fingers to look smooth.
+    init(displayID: CGDirectDisplayID, pointerHandoff: PointerHandoff?, steadyLink: Bool = false) {
+        scrollSmoother = ScrollSmoother(timeConstant: Self.scrollSmoothing(steadyLink: steadyLink))
         self.displayID = displayID
         self.pointerHandoff = pointerHandoff
     }
 
     deinit {
         scrollTick?.cancel()
+    }
+
+    /// The pen lane and the main connection both inject, each from its own
+    /// queue. Recursive: some entry points use each other.
+    private let lock = NSRecursiveLock()
+    private var heldActions = HeldActions()
+
+    /// A HostAction from the iPad's gestures, Pencil buttons or key strip.
+    func handleAction(_ action: HostAction, phase: HostAction.Phase) {
+        lock.lock(); defer { lock.unlock() }
+        if action == .rightClick {
+            guard phase != .up, !penDown, !isDown else { return }
+            let p = currentCursor()
+            postMouse(.rightMouseDown, at: p, button: .right, clickState: 1)
+            postMouse(.rightMouseUp, at: p, button: .right, clickState: 1)
+            return
+        }
+        switch phase {
+        case .tap:
+            postKey(action, down: true)
+            postKey(action, down: false)
+        case .down:
+            if heldActions.press(action) { postKey(action, down: true) }
+        case .up:
+            if heldActions.release(action) { postKey(action, down: false) }
+        }
+    }
+
+    /// The pen's connection went away: lift the pen and let go of every held
+    /// key, or the Mac would keep drawing or keep Shift down with nobody there.
+    func releaseEverything() {
+        lock.lock(); defer { lock.unlock() }
+        for action in heldActions.held { handleAction(action, phase: .up) }
+        if penDown {
+            penDown = false
+            postTabletPoint(phase: .up, x: nil, y: nil, pressure: 0, tiltX: 0, tiltY: 0, rotation: 0)
+        }
+        setProximity(entering: false, at: currentCursor())
+    }
+
+    private func postKey(_ action: HostAction, down: Bool) {
+        guard let stroke = HostActionKeys.stroke(for: action),
+              let event = CGEvent(keyboardEventSource: source, virtualKey: stroke.key, keyDown: down) else { return }
+        // A modifier's own release no longer carries its flag.
+        let own: CGEventFlags = down || !HostActionKeys.isModifier(action) ? stroke.flags : []
+        event.flags = own.union(heldActions.flags)
+        event.post(tap: .cghidEventTap)
+    }
+
+    /// Modifiers held on any keyboard or on the iPad. Pen events that leave
+    /// them out make Shift-lines and Option-picks fail in drawing apps.
+    private var modifiersNow: CGEventFlags {
+        CGEventSource.flagsState(.combinedSessionState).intersection(HostActionKeys.penModifiers)
+            .union(heldActions.flags)
     }
 
     static func ensureAccessibilityPermission() -> Bool {
@@ -86,6 +143,7 @@ final class InputInjector {
     /// the wire's optional `touch.button`; only `"right"` changes anything, and
     /// only on `began` (the rest of the press follows the button it started with).
     func handleTouch(phase: String, x: Double, y: Double, button: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
         let bounds = CGDisplayBounds(displayID)   // global CG coords, y-down
         let point = CGPoint(
             x: bounds.origin.x + x * bounds.width,
@@ -187,13 +245,13 @@ final class InputInjector {
     // there by ScrollSmoother at 120 Hz (the tick runs only while a scroll is
     // in flight), and closing either on disconnect must not race the stream.
     private let gestureQueue = DispatchQueue(label: "input.gesture", qos: .userInteractive)
-    private var scrollSmoother = ScrollSmoother(timeConstant: InputInjector.scrollSmoothing)
+    private var scrollSmoother: ScrollSmoother
     private var scrollTick: DispatchSourceTimer?
     private var lastScrollTick: TimeInterval = 0
 
     /// `defaults write … scrollSmoothingMs -int N` (0 = post deltas as they arrive).
-    private static var scrollSmoothing: TimeInterval {
-        let ms = UserDefaults.standard.object(forKey: "scrollSmoothingMs") as? Double ?? 25
+    private static func scrollSmoothing(steadyLink: Bool) -> TimeInterval {
+        let ms = UserDefaults.standard.object(forKey: "scrollSmoothingMs") as? Double ?? (steadyLink ? 6 : 25)
         return max(ms, 0) / 1000
     }
 
@@ -339,6 +397,7 @@ final class InputInjector {
     }
 
     func handleProximity(entering: Bool, x: Double, y: Double, tool: PencilTool = .pen) {
+        lock.lock(); defer { lock.unlock() }
         let p = screenPoint(nx: x, ny: y)
         if entering { switchTool(to: tool, at: p) }
         setProximity(entering: entering, at: p)
@@ -350,6 +409,7 @@ final class InputInjector {
                       pressure: Double, azimuth: Double, altitude: Double,
                       rotation: Double, tool: PencilTool = .pen,
                       probeID: Int64? = nil) {
+        lock.lock(); defer { lock.unlock() }
         // Pencil-to-glass probe (Shared/PencilProbe.swift): every event posted
         // for this sample carries the id. Cleared on exit so nothing else is tagged.
         currentProbeID = probeID
@@ -509,7 +569,7 @@ final class InputInjector {
         case .drag, .hover:
             break
         }
-        ev.flags = .maskNonCoalesced
+        ev.flags = modifiersNow.union(.maskNonCoalesced)
         ev.post(tap: .cghidEventTap)
     }
 

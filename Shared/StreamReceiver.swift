@@ -55,6 +55,7 @@ struct PerfStats: Equatable {
     // Metal renderer path only:
     var decodeP50 = 0.0          // VTDecompressionSession decode, ms
     var photonP50 = 0.0          // Mac capture → frame actually on glass, ms
+    var inkP50 = 0.0      // pen sample → the app's ink back here
     var photonP95 = 0.0
 }
 
@@ -198,6 +199,15 @@ final class StreamReceiver: ObservableObject {
     // Mac sound (MediaControls): TCP listener on port+2, offered in hello
     // once ready. A stub on macOS.
     private let audio = AudioPlayback()
+    private let penLane = PenLaneListener()
+    #if os(iOS)
+    var offersPenLane = true
+    #else
+    var offersPenLane = false
+    #endif
+    /// The stroke in progress keeps the connection it began on, so its
+    /// samples cannot overtake each other when the lane comes or goes.
+    private var strokeUsesLane: Bool?
     private var audioPort: UInt16 { MediaControls.audioPort(forMainPort: port) }
 
     #if os(iOS)
@@ -287,6 +297,11 @@ final class StreamReceiver: ObservableObject {
     // Metal renderer path (experimental, "metalRenderer" setting): we decode
     // explicitly and hand BGRA buffers out; called on the receiver queue.
     var onDecodedFrame: ((_ pixelBuffer: CVPixelBuffer, _ captureMs: Double?) -> Void)?
+    /// Draws lossless tiles over the last decoded frame. On `queue`, in order
+    /// with `onDecodedFrame`.
+    var onTiles: ((TileStream.Update) -> Void)?
+    private var tilesInSecond = false
+    private var inkWindow: [Double] = []
     // AVSampleBufferDisplayLayer path: called on the receiver queue each time
     // a frame is handed to the layer. The iOS video view uses it to tell a
     // moving picture from a still one (iOS/PanelRateHold.swift). Read and
@@ -598,6 +613,7 @@ final class StreamReceiver: ObservableObject {
                 self.listenerHealthy = false
                 self.stopCursorListener()
                 self.audio.stop()
+                self.penLane.stop()
                 self.setConnected(false)
                 self.setStatus(status)
                 completion?()
@@ -839,6 +855,10 @@ final class StreamReceiver: ObservableObject {
             }
         }
         audio.start(port: audioPort)
+        if offersPenLane {
+            penLane.onAvailabilityChange = audio.onAvailabilityChange
+            penLane.start(port: PenLane.port(forMainPort: port))
+        }
     }
 
     /// Make `conn` the session: replace any existing connection and reset
@@ -1270,6 +1290,10 @@ final class StreamReceiver: ObservableObject {
             hello[MediaControls.helloAudioPortKey] = Int(offer.port)
             hello[MediaControls.helloAudioTokenKey] = offer.token
         }
+        if let offer = penLane.announcement {
+            hello[PenLane.helloPortKey] = Int(offer.port)
+            hello[PenLane.helloTokenKey] = offer.token
+        }
         #if os(iOS)
         hello[MediaControls.helloBrightnessKey] = currentBrightness
         #endif
@@ -1465,7 +1489,32 @@ final class StreamReceiver: ObservableObject {
                                                               sentWallMs: nowMs, pen: pen))
             if synthetic { msg[PencilProbe.syntheticKey] = true }
         }
-        sendControl(msg)
+        let lane = strokeUsesLane ?? penLane.isReady
+        strokeUsesLane = phase == "down" || phase == "move" ? lane : nil
+        sendPen(msg, lane: lane)
+    }
+
+    /// Pen sample to the computer's own ink arriving here, in seconds, from
+    /// the instant-ink overlay. The whole trip through the drawing app.
+    func recordInkDelays(_ seconds: [Double]) {
+        queue.async {
+            self.inkWindow.append(contentsOf: seconds.map { $0 * 1000 })
+            if self.inkWindow.count > 1000 { self.inkWindow.removeFirst(self.inkWindow.count - 1000) }
+        }
+    }
+
+    /// Ask the computer for a HostAction. It takes the pen's connection, so a
+    /// held Shift arrives before the stroke it is meant for.
+    func sendAction(_ action: HostAction, phase: HostAction.Phase) {
+        guard macInputFeatures.contains(HostAction.feature) else { return }
+        sendPen(["type": HostAction.messageType, "action": action.rawValue, "phase": phase.rawValue],
+                lane: strokeUsesLane ?? penLane.isReady)
+    }
+
+    /// Main thread.
+    private func sendPen(_ message: [String: Any], lane: Bool) {
+        if lane, penLane.send(message) { return }
+        sendControl(message)
     }
 
     /// In a synthetic probe run the real Pencil stays off the wire: a hovering
@@ -1488,7 +1537,7 @@ final class StreamReceiver: ObservableObject {
         var msg: [String: Any] = ["type": "proximity", "entering": entering, "x": x, "y": y]
         if macSupportsEraser { msg["tool"] = tool.rawValue }
         if pencilProbe.isOn, synthetic { msg[PencilProbe.syntheticKey] = true }
-        sendControl(msg)
+        sendPen(msg, lane: strokeUsesLane ?? penLane.isReady)
     }
 
     private func sendControl(_ message: [String: Any], on conn: NWConnection? = nil,
@@ -1585,6 +1634,10 @@ final class StreamReceiver: ObservableObject {
             handleProRes(data, header: h)
             return
         }
+        if TileStream.isTileMessage(data) {
+            handleTiles(data)
+            return
+        }
         // Pure JSON payload = control message (pong, cursor sprite etc.).
         // Video frames also begin with '{' (telemetry prefix) but always
         // contain start codes — the null bytes make them unambiguous even
@@ -1669,6 +1722,22 @@ final class StreamReceiver: ObservableObject {
         guard !vclNALUs.isEmpty else { return }
         // All slices of one wire frame go into ONE sample buffer.
         enqueueFrame(vclNALUs, captureMs: captureMs, sendMs: sendMs)
+    }
+
+    /// Lossless tiles (Shared/TileStream.swift). Unlike video frames they are
+    /// never skipped: each one only carries what changed since the last.
+    private func handleTiles(_ data: Data) {
+        if renderingPaused { return }   // resuming asks for a keyframe
+        let started = nowMs
+        guard let sink = onTiles, let update = TileStream.decode(data) else {
+            requestKeyframeIfNeeded()
+            return
+        }
+        sink(update)
+        guard !update.refinement else { return }
+        decodeWindow.append(nowMs - started)
+        tilesInSecond = true
+        recordFrameStats(captureMs: update.captureMs, sendMs: update.sendMs)
     }
 
     /// ProRes frame (debug path): decode synchronously on the receiver queue
@@ -1923,7 +1992,9 @@ final class StreamReceiver: ObservableObject {
             stats.e2eSamples = e2eRing
             stats.transport = transport
             stats.codec = proresInSecond ? "ProRes" : (streamCodec == "hevc" ? "HEVC" : "H.264")
+            if tilesInSecond { stats.codec += " + tiles" }
             proresInSecond = false
+            tilesInSecond = false
             let medianInterval = percentile(frameIntervals, 0.5)
             stats.hitches = frameIntervals.filter { $0 > medianInterval * 1.5 }.count
             stats.macDrops = macDrops
@@ -1936,6 +2007,7 @@ final class StreamReceiver: ObservableObject {
             stats.decodeP50 = percentile(decodeWindow, 0.5)
             stats.photonP50 = percentile(photonWindow, 0.5)
             stats.photonP95 = percentile(photonWindow, 0.95)
+            stats.inkP50 = percentile(inkWindow, 0.5)
             framesThisWindow = 0
             bytesThisWindow = 0
             stallsThisWindow = 0
@@ -1965,6 +2037,9 @@ final class StreamReceiver: ObservableObject {
                     "dec50": stats.decodeP50.rounded(),
                     "ph50": stats.photonP50.rounded(),
                     "ph95": stats.photonP95.rounded(),
+                    "ink50": stats.inkP50.rounded(),
+                    "ink95": percentile(inkWindow, 0.95).rounded(),
+                    "inkN": inkWindow.count,
                     "offsetKnown": clockOffsetMs != nil,
                     // Frame pacing over the last ~120 frames: a "hitch" is a gap
                     // over 1.5x the median, i.e. at least one frame missing from
@@ -1982,6 +2057,7 @@ final class StreamReceiver: ObservableObject {
                 encodeWindow.removeAll(keepingCapacity: true)
                 decodeWindow.removeAll(keepingCapacity: true)
                 photonWindow.removeAll(keepingCapacity: true)
+                inkWindow.removeAll(keepingCapacity: true)
             }
 
             DispatchQueue.main.async {

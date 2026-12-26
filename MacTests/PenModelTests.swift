@@ -1,0 +1,88 @@
+import XCTest
+
+final class PenModelTests: XCTestCase {
+    private let paper = YCbCr(y: 235, cb: 128, cr: 128), red = YCbCr(y: 80, cb: 90, cr: 240)
+
+    /// A pen moving right at 4 px per 4 ms while the picture trails by `delay`.
+    private func draw(delay: Double, ink: (Int) -> YCbCr, halfWidth: Int = 3, steps: Int = 60)
+        -> (ghost: GhostInk, now: Double, tipX: Double) {
+        var g = GhostInk(), inkTo = -1000, now = 0.0
+        let read: GhostInk.Reader = { [paper] x, y in
+            x >= 100 && x <= inkTo && abs(y - 50) <= halfWidth ? ink(x) : paper
+        }
+        for i in 0..<steps {
+            now = Double(i) * 0.004
+            let p = CGPoint(x: 100 + i * 4, y: 50)
+            if i == 0 { g.begin(at: p, time: now, read: read) } else { g.add(p, time: now, read: read) }
+            inkTo = 100 + Int((now - delay) / 0.004) * 4
+            g.pictureChanged(at: now, read: read)
+        }
+        return (g, now, Double(100 + (steps - 1) * 4))
+    }
+
+    func testFillsTheGapInTheBrushesOwnColourAndWidth() throws {
+        let (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
+        let ink = try XCTUnwrap(g.ink(at: now, tip: CGPoint(x: tip + 6, y: 50)))
+        XCTAssertEqual(ink.colour, red)
+        XCTAssertEqual(ink.width, 7, accuracy: 1.5)
+        XCTAssertEqual(ink.points.last?.x, tip + 6)
+        // Reaches back under ink that is already there, so no gap shows.
+        XCTAssertLessThan(Double(ink.points[0].x), tip - 0.04 / 0.004 * 4)
+    }
+
+    func testDelaysAreMeasuredFromPenToPicture() {
+        var (g, _, _) = draw(delay: 0.04, ink: { _ in self.red })
+        let d = g.takeInkDelays().sorted()
+        XCTAssertEqual(d[d.count / 2], 0.04, accuracy: 0.005)
+    }
+
+    func testDrawsNothingWithoutASteadyColour() {
+        // A dragged window or a photo under a pan.
+        let (g, now, tip) = draw(delay: 0.04, ink: { YCbCr(y: ($0 * 37) % 200 + 16, cb: ($0 * 11) % 200, cr: 128) })
+        XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
+    }
+
+    func testDrawsNothingWhenNoInkEverComes() {
+        let (g, now, tip) = draw(delay: 100, ink: { _ in self.red })
+        XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
+    }
+
+    func testLeavesAfterTheStroke() {
+        var (g, now, _) = draw(delay: 0.04, ink: { _ in self.red })
+        g.end()
+        XCTAssertNotNil(g.ink(at: now + 0.02, tip: nil))
+        XCTAssertNil(g.ink(at: now + 0.3, tip: nil))
+    }
+
+    func testPressureCurve() {
+        let c = PenCurve(firmness: PenCurve.defaultFirmness, threshold: 0)
+        XCTAssertEqual(c.pressure(0), 0)
+        XCTAssertEqual(c.pressure(1), 1)
+        // UIKit calls 1.0 of ~4.17 an average touch.
+        XCTAssertEqual(c.pressure(0.24), 0.45, accuracy: 0.06)
+        var last = -1.0
+        for i in 0...100 { let p = c.pressure(Double(i) / 100); XCTAssertGreaterThanOrEqual(p, last); last = p }
+        XCTAssertEqual(PenCurve(firmness: 0.5, threshold: 0.05).pressure(0.04), 0)
+        XCTAssertEqual(PenCurve.perpendicular(force: 0.5, altitude: .pi / 2), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(PenCurve.perpendicular(force: 0.5, altitude: 0.1), 0.5 * 2.0.squareRoot(), accuracy: 1e-6)
+    }
+
+    func testGateIgnoresWobbleAndDoesNotJump() {
+        var g = GestureGate(threshold: 0.1)
+        XCTAssertEqual(g.update(0.05), .waiting)
+        XCTAssertFalse(g.close())
+        XCTAssertEqual(g.update(0.12), .began)
+        XCTAssertEqual(g.update(0.15), .changed(0.15 - 0.12))
+        XCTAssertTrue(g.close())
+        XCTAssertEqual(g.update(-0.05), .waiting)
+    }
+
+    func testHeldActions() {
+        var h = HeldActions()
+        XCTAssertTrue(h.press(.shift)); XCTAssertFalse(h.press(.shift))
+        XCTAssertTrue(h.press(.pan)); XCTAssertTrue(h.press(.option))
+        XCTAssertEqual(h.flags, [.maskShift, .maskAlternate])   // Space is no modifier
+        XCTAssertTrue(h.release(.shift)); XCTAssertFalse(h.release(.shift))
+        for a in HostAction.allCases where a != .rightClick { XCTAssertNotNil(HostActionKeys.stroke(for: a), "\(a)") }
+    }
+}

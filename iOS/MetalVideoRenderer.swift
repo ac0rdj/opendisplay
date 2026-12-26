@@ -28,7 +28,21 @@ final class MetalVideoRenderer {
 
     private let renderQueue = DispatchQueue(label: "metal.render", qos: .userInteractive)
     private let lock = NSLock()
-    private var pendingFrame: (buffer: CVPixelBuffer, captureMs: Double?, p3: Bool, arrived: CFTimeInterval)?
+    /// What to draw next: the newest video frame, if one came, and the tiles
+    /// that came after it. A newer frame replaces an undrawn one and the tiles
+    /// before it; tiles are only ever added, since each carries different changes.
+    private struct Pending {
+        var frame: (buffer: CVPixelBuffer, p3: Bool)?
+        var tiles: [TileStream.Update] = []
+        var captureMs: Double?
+        var arrived: CFTimeInterval = 0
+        var isEmpty: Bool { frame == nil && tiles.isEmpty }
+    }
+    private var pending = Pending()
+    private var drainQueued = false
+    // Drawing thread only.
+    private var shown: (buffer: CVPixelBuffer, p3: Bool)?
+    private let canvas: TileCanvas
     /// Measurement knobs (launch arguments, tools/hz120/present-timing):
     /// `-metal8bit YES` draws into an 8-bit sRGB layer instead of the
     /// extended-range one P3 needs; `-metalDrawables 2` shrinks the queue.
@@ -84,6 +98,7 @@ final class MetalVideoRenderer {
               let queue = device.makeCommandQueue() else { return nil }
         self.device = device
         self.commandQueue = queue
+        canvas = TileCanvas(device: device)
 
         // Fullscreen quad sampling NV12 (BT.709 video range) — compiled from
         // source so the project needs no .metal build phase.
@@ -236,81 +251,92 @@ final class MetalVideoRenderer {
 
     /// Called on the receiver's queue — returns immediately.
     func render(_ pixelBuffer: CVPixelBuffer, captureMs: Double?, p3: Bool = false) {
-        lock.lock()
-        let hadPending = pendingFrame != nil
-        pendingFrame = (pixelBuffer, captureMs, p3, CACurrentMediaTime())
-        lock.unlock()
-        if hadPending { timing.noteReplaced() }
-        // The link modes draw from their own callback and only need the slot.
-        guard mode == .direct else { return }
-        // A pending frame means a drain is already queued and will pick up
-        // the newer buffer we just stored.
-        if !hadPending {
-            renderQueue.async { [weak self] in self?.drainPending() }
+        enqueue { $0 = Pending(frame: (pixelBuffer, p3), captureMs: captureMs) }
+    }
+
+    /// Tiles to draw over the last frame. Same queue as `render(_:captureMs:p3:)`.
+    func render(_ update: TileStream.Update) {
+        enqueue {
+            $0.tiles.append(update)
+            if !update.refinement || $0.captureMs == nil { $0.captureMs = update.captureMs }
         }
     }
 
-    private func drainPending() {
-        if latestAfterWait {
-            drainNewestAfterWait()
+    private func enqueue(_ change: (inout Pending) -> Void) {
+        lock.lock()
+        let hadPending = !pending.isEmpty
+        change(&pending)
+        pending.arrived = CACurrentMediaTime()
+        // The link modes draw from their own callback and only need the slot.
+        // A queued drain picks up whatever is here when it runs.
+        let queueDrain = mode == .direct && !drainQueued
+        if queueDrain { drainQueued = true }
+        lock.unlock()
+        if hadPending { timing.noteReplaced() }
+        if queueDrain { renderQueue.async { [weak self] in self?.drain() } }
+    }
+
+    private func takePending() -> Pending {
+        lock.lock(); defer { lock.unlock() }
+        drainQueued = false
+        defer { pending = Pending() }
+        return pending
+    }
+
+    /// No drawable: keep the work, under anything newer.
+    private func putBack(_ old: Pending) {
+        lock.lock(); defer { lock.unlock() }
+        guard pending.frame == nil else { return }
+        pending.frame = old.frame
+        pending.tiles = old.tiles + pending.tiles
+        if pending.captureMs == nil { pending.captureMs = old.captureMs }
+        pending.arrived = max(pending.arrived, old.arrived)
+        guard mode == .direct, !drainQueued else { return }
+        drainQueued = true
+        renderQueue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in self?.drain() }
+    }
+
+    /// Wait for a drawable with the work still in the slot, so frames that
+    /// arrive meanwhile replace it, then draw whatever is newest.
+    private func drain() {
+        guard latestAfterWait else {
+            draw(takePending())
             return
         }
         lock.lock()
-        let frame = pendingFrame
-        pendingFrame = nil
+        let next = pending.frame?.buffer
         lock.unlock()
-        guard let frame else { return }
-        setLayerColour(p3: frame.p3)
-        draw(frame.buffer, captureMs: frame.captureMs, arrived: frame.arrived)
-    }
-
-    /// Wait for a drawable with the frame still in the slot, so frames that
-    /// arrive meanwhile replace it, then draw whatever is newest. While this
-    /// waits, `render` sees a pending frame and queues no second drain.
-    private func drainNewestAfterWait() {
-        lock.lock()
-        let peek = pendingFrame
-        lock.unlock()
-        guard let peek else { return }
-        let size = CGSize(width: CVPixelBufferGetWidth(peek.buffer), height: CVPixelBufferGetHeight(peek.buffer))
-        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+        guard let buffer = next ?? shown?.buffer else { _ = takePending(); return }
+        fitDrawable(to: buffer)
         let waitStarted = CACurrentMediaTime()
         let drawable = metalLayer.nextDrawable()
         let gotDrawable = CACurrentMediaTime()
-        lock.lock()
-        let frame = pendingFrame
-        pendingFrame = nil
-        lock.unlock()
-        // No drawable (nextDrawable timed out): the frame is dropped, as in
-        // the old order, and the emptied slot lets the next frame start a
-        // new drain instead of waiting behind this one forever.
-        guard let frame, let drawable else { return }
-        setLayerColour(p3: frame.p3)
-        draw(frame.buffer, captureMs: frame.captureMs, arrived: frame.arrived,
-             linkDrawable: drawable, waitStarted: waitStarted, gotDrawableAt: gotDrawable)
+        let work = takePending()
+        guard let drawable else { putBack(work); return }
+        draw(work, linkDrawable: drawable, waitStarted: waitStarted, gotDrawableAt: gotDrawable)
     }
 
-    /// Link modes: draw the newest stored frame, or nothing if none arrived
+    private func fitDrawable(to buffer: CVPixelBuffer) {
+        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+    }
+
+    /// Link modes: draw the newest stored work, or nothing if none arrived
     /// since the last callback. `drawable` is the link's own drawable, nil for
     /// the update link (which asks the layer).
     fileprivate func drawLatest(drawable: CAMetalDrawable?) {
-        lock.lock()
-        let frame = pendingFrame
+        let work = takePending()
+        guard !work.isEmpty else { return }
         // A drawable made before a resolution change keeps the old size; leave
-        // the frame pending and draw it into the next, correctly sized one.
-        if let frame, let drawable,
-           drawable.texture.width != CVPixelBufferGetWidth(frame.buffer)
-            || drawable.texture.height != CVPixelBufferGetHeight(frame.buffer) {
-            lock.unlock()
-            metalLayer.drawableSize = CGSize(width: CVPixelBufferGetWidth(frame.buffer),
-                                             height: CVPixelBufferGetHeight(frame.buffer))
+        // the work pending and draw it into the next, correctly sized one.
+        if let buffer = work.frame?.buffer, let drawable,
+           drawable.texture.width != CVPixelBufferGetWidth(buffer)
+            || drawable.texture.height != CVPixelBufferGetHeight(buffer) {
+            putBack(work)
+            fitDrawable(to: buffer)
             return
         }
-        pendingFrame = nil
-        lock.unlock()
-        guard let frame else { return }
-        setLayerColour(p3: frame.p3)
-        draw(frame.buffer, captureMs: frame.captureMs, arrived: frame.arrived, linkDrawable: drawable)
+        draw(work, linkDrawable: drawable)
     }
 
     private func setLayerColour(p3: Bool) {
@@ -323,7 +349,7 @@ final class MetalVideoRenderer {
         Log.info("metal layer colour: \(p3 ? "Display P3" : "sRGB")")
     }
 
-    private func draw(_ pixelBuffer: CVPixelBuffer, captureMs: Double?, arrived: CFTimeInterval,
+    private func draw(_ work: Pending,
                       linkDrawable: CAMetalDrawable? = nil,
                       waitStarted: CFTimeInterval? = nil, gotDrawableAt: CFTimeInterval? = nil) {
         // With the drawable already in hand (link modes, latest-after-wait),
@@ -331,11 +357,12 @@ final class MetalVideoRenderer {
         // timing breakdown still shows it. A frame that arrived during the
         // wait gets a negative queue hop; arrival → glass stays exact.
         let started = waitStarted ?? CACurrentMediaTime()
+        // Tiles with no frame under them: nothing to draw on yet.
+        guard !work.isEmpty, let base = work.frame ?? shown else { return }
+        let (pixelBuffer, captureMs, arrived) = (base.buffer, work.captureMs, work.arrived)
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
-        if metalLayer.drawableSize != CGSize(width: w, height: h) {
-            metalLayer.drawableSize = CGSize(width: w, height: h)
-        }
+        fitDrawable(to: pixelBuffer)
 
         guard let cache = textureCache else { return }
         var cvY: CVMetalTexture?
@@ -349,7 +376,11 @@ final class MetalVideoRenderer {
               let texCbCr = CVMetalTextureGetTexture(cvCbCr) else { return }
 
         guard let drawable = linkDrawable ?? metalLayer.nextDrawable(),
-              let cmd = commandQueue.makeCommandBuffer() else { return }
+              let cmd = commandQueue.makeCommandBuffer() else { putBack(work); return }
+        setLayerColour(p3: base.p3)
+        shown = base
+        if work.frame != nil { canvas.reset() }
+        let drawn = canvas.apply(work.tiles, over: (texY, texCbCr), in: cmd) ?? (texY, texCbCr)
         let gotDrawable = gotDrawableAt ?? CACurrentMediaTime()
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -357,8 +388,8 @@ final class MetalVideoRenderer {
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(texY, index: 0)
-        encoder.setFragmentTexture(texCbCr, index: 1)
+        encoder.setFragmentTexture(drawn.0, index: 0)
+        encoder.setFragmentTexture(drawn.1, index: 1)
         encoder.setFragmentBytes(&toSRGB, length: MemoryLayout<simd_float3x3>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()

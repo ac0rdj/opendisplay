@@ -74,7 +74,7 @@ enum InputFeature {
     static let touches = "touches"
 
     /// Everything this build's sender handles, as announced in `welcome`.
-    static let sender = [button, scrollPhase, magnify, gesture, rotate, eraser, touches]
+    static let sender = [button, scrollPhase, magnify, gesture, rotate, eraser, touches, HostAction.feature]
 }
 
 /// Features a receiver announces in `hello.features`, so the sender only

@@ -19,6 +19,13 @@ enum AppPresentation: String, CaseIterable {
 }
 
 @main
+enum Main {
+    static func main() {
+        if CommandLine.arguments.contains("--selftest") { MainActor.assumeIsolated { SelfTest.run() } }
+        OpenSidecarMacApp.main()
+    }
+}
+
 struct OpenSidecarMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var controller = SenderController.shared
@@ -45,8 +52,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // run; the menu item drives manual "Check for Updates…". Held for the
     // app's lifetime here so every window (menu bar + control window) shares
     // one updater instance.
+    //
+    // Never started in this fork: the feed serves the stock app, which would
+    // replace this one.
     let updater = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hand the updater to the control window, which is built outside the

@@ -36,6 +36,9 @@ struct PhoneInfo: Decodable {
     var audioPort: Int?      // TCP port for the sound connection (MediaControls)
     var audioToken: String?  // proves an audio connection belongs to this hello
 
+    var penPort: Int?        // TCP port for the pen's own connection (PenLane)
+    var penToken: String?    // proves a pen connection belongs to this hello
+
     /// The receiver's panel shows Display P3.
     var isP3: Bool { gamut == "p3" }
 

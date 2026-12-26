@@ -61,6 +61,9 @@ final class MacSenderEncoderTests: XCTestCase {
     /// whether the encoder is free. Refused as busy, the request must stay,
     /// or the receiver that asked never gets its keyframe.
     func testAKeyframeRequestSurvivesABusyEncoder() throws {
+        // One slot instead of the usual three, so the second frame finds it taken.
+        UserDefaults.standard.set(1, forKey: "maxPendingEncodes")
+        defer { UserDefaults.standard.removeObject(forKey: "maxPendingEncodes") }
         let encoder = try sender.setupEncoderForTesting(configuration())
         let frame = try buffer()
 

@@ -18,6 +18,7 @@ struct OpenSidecarPhoneApp: App {
         // and latency as the system video layer (tools/hz120/README.md). A
         // value the user saved still wins; registered before any view reads it.
         UserDefaults.standard.register(defaults: ["metalRenderer": true])
+        PencilSettings.registerDefaults()
     }
 
     var body: some Scene {
@@ -347,8 +348,6 @@ struct SettingsView: View {
     @AppStorage("showAnalytics") private var showAnalytics = false
     @AppStorage("metalRenderer") private var metalRenderer = true
     @AppStorage(VideoLayerView.VideoView.oneFingerScrollKey) private var oneFingerScroll = true
-    @AppStorage(InputCaptureEngine.pencilStartsScrollingKey) private var pencilStartsScrolling = false
-    @AppStorage(InputCaptureEngine.pencilPredictionKey) private var pencilPrediction = false
     // Set once the user tapped "Rate on the App Store": the row is an
     // invitation, not a permanent fixture.
     @AppStorage("rateAppTapped") private var rateAppTapped = false
@@ -406,14 +405,7 @@ struct SettingsView: View {
                     Text("One-finger drag scrolls like a touchscreen; hold still first to select or drag. Off, one finger moves and drags the pointer like a mouse.")
                 }
 
-                Section {
-                    Toggle("Start in Scroll mode", isOn: $pencilStartsScrolling)
-                    Toggle("Predict Pencil strokes", isOn: $pencilPrediction)
-                } header: {
-                    Text("Apple Pencil")
-                } footer: {
-                    Text("Squeeze Apple Pencil Pro to switch between Draw mode (draw, select and drag with pressure and tilt) and Scroll mode (drag scrolls, tap clicks, hold still then drag to select). Double-tap to switch to the eraser and back. Start in Scroll mode takes effect the next time the display connects.\n\nSends where the Pencil is about to be, so lines keep up with the tip. The Mac can't take a wrong guess back, so fast turns may show a small overshoot.")
-                }
+                PencilSettingsSection()
 
                 Section {
                     Toggle("Metal renderer (P3 colour)", isOn: $metalRenderer)
@@ -852,9 +844,21 @@ struct VideoLayerView: UIViewRepresentable {
             // The 120 Hz panel hold, as on the video-layer path below.
             let hold = PanelRateHold.forVideoView()
             view.panelRateHold = hold
-            receiver.onDecodedFrame = { [weak renderer, weak receiver, weak hold] pixelBuffer, captureMs in
+            let overlay = PencilOverlay()
+            view.pencilOverlay = overlay
+            overlay.videoRect = { [weak view] in view?.videoRect() }
+            overlay.isP3 = { [weak receiver] in receiver?.streamIsDisplayP3 ?? false }
+            overlay.onInkDelays = { [weak receiver] in receiver?.recordInkDelays($0) }
+            overlay.attach(to: view)
+            receiver.onDecodedFrame = { [weak renderer, weak receiver, weak hold, weak overlay] pixelBuffer, captureMs in
                 renderer?.render(pixelBuffer, captureMs: captureMs,
                                  p3: receiver?.streamIsDisplayP3 ?? false)
+                overlay?.pictureChanged(pixelBuffer)
+                hold?.noteFrame()
+            }
+            receiver.onTiles = { [weak renderer, weak hold, weak overlay] update in
+                renderer?.render(update)
+                overlay?.pictureChanged(update)
                 hold?.noteFrame()
             }
             renderer.onPresented = { [weak receiver] presentedTime, captureMs in
@@ -868,6 +872,7 @@ struct VideoLayerView: UIViewRepresentable {
             }
         } else {
             receiver.onDecodedFrame = nil   // route frames back to AVSBDL
+            receiver.onTiles = nil
             displayLayer.frame = view.bounds
             view.layer.addSublayer(displayLayer)
             let hold = PanelRateHold.forVideoView()
@@ -887,6 +892,12 @@ struct VideoLayerView: UIViewRepresentable {
                                  altitude: altitude, rotation: roll, tool: tool,
                                  touchTime: touchTime, predicted: predicted,
                                  strokePredicts: strokePredicts)
+            view?.penMoved(phase: phase, x: x, y: y, time: touchTime, predicted: predicted)
+        }
+        view.inputEngine.onLocalPrediction = { [weak view] x, y in view?.pencilOverlay?.predicted(x: x, y: y) }
+        view.inputEngine.onStrokeCancelled = { [weak view] in view?.pencilOverlay?.cancel() }
+        view.inputEngine.onHostAction = { [weak receiver] action, phase in
+            receiver?.sendAction(action, phase: phase)
         }
         view.inputEngine.onProximity = { [weak receiver] entering, x, y, tool in
             receiver?.sendProximity(entering: entering, x: x, y: y, tool: tool)
@@ -907,9 +918,10 @@ struct VideoLayerView: UIViewRepresentable {
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
         pan.allowedTouchTypes = fingerTypes
+        pan.delegate = view.pinchRotateDelegate
         view.addGestureRecognizer(pan)
 
-        // Two-finger tap = secondary click, as on a Mac trackpad.
+        // Two- and three-finger taps: undo and redo unless Settings says otherwise.
         let twoFingerTap = UITapGestureRecognizer(target: view, action: #selector(VideoView.didTwoFingerTap(_:)))
         twoFingerTap.numberOfTouchesRequired = 2
         // Single-finger taps must not wait for this recognizer to give up.
@@ -917,8 +929,15 @@ struct VideoLayerView: UIViewRepresentable {
         twoFingerTap.allowedTouchTypes = fingerTypes
         view.addGestureRecognizer(twoFingerTap)
 
-        // Pinch = trackpad magnify. Not simultaneous with the two-finger pan:
-        // whichever the fingers commit to first wins, as on a trackpad.
+        let threeFingerTap = UITapGestureRecognizer(target: view, action: #selector(VideoView.didThreeFingerTap(_:)))
+        threeFingerTap.numberOfTouchesRequired = 3
+        threeFingerTap.delaysTouchesEnded = false
+        threeFingerTap.allowedTouchTypes = fingerTypes
+        view.addGestureRecognizer(threeFingerTap)
+        twoFingerTap.require(toFail: threeFingerTap)
+
+        // Pinch = trackpad magnify. Pan, pinch and rotate run together, so two
+        // fingers move, zoom and turn a canvas in one go as in an iPad app.
         let pinch = UIPinchGestureRecognizer(target: view, action: #selector(VideoView.didPinch(_:)))
         // A one-finger lift must not wait for the pinch to give up: held
         // back past the long-press delay, a tap would read as a hold.
@@ -926,8 +945,7 @@ struct VideoLayerView: UIViewRepresentable {
         pinch.allowedTouchTypes = fingerTypes
         view.addGestureRecognizer(pinch)
 
-        // Rotate = trackpad rotate. Simultaneous with the pinch (a trackpad
-        // reports both from one gesture), still exclusive with the pan.
+        // Rotate = trackpad rotate.
         let rotation = UIRotationGestureRecognizer(target: view, action: #selector(VideoView.didRotate(_:)))
         rotation.delaysTouchesEnded = false
         rotation.allowedTouchTypes = fingerTypes
@@ -964,6 +982,7 @@ struct VideoLayerView: UIViewRepresentable {
     /// layer path treats untagged video as sRGB, so it gets the sRGB stream.
     static func helloFeatures(metal: Bool) -> [String] {
         var features = [ReceiverFeature.touchRegions]
+        if metal { features.append(TileStream.helloFeature) }
         if metal, MetalVideoRenderer.presentsDisplayP3,
            UIScreen.main.traitCollection.displayGamut == .P3 {
             features.append(ReceiverFeature.p3Video)
@@ -984,6 +1003,35 @@ struct VideoLayerView: UIViewRepresentable {
         /// Pencil-to-glass probe (debug, Metal path): its display link retains it, so stop it with the view.
         var pencilGenerator: PencilProbeGenerator?
         let inputEngine = InputCaptureEngine()
+        /// Ink the computer has not sent back yet (Metal path only).
+        var pencilOverlay: PencilOverlay?
+        private var lastPenTime = -1.0
+
+        /// The pen is where the pointer is: draw the pointer there at once
+        /// instead of waiting for the computer to send its position back.
+        func penMoved(phase: String, x: Double, y: Double, time: TimeInterval, predicted: Bool) {
+            guard !predicted else { return }
+            if phase != "hover" { pencilOverlay?.pen(phase, x: x, y: y, time: time) }
+            placeCursor(x: x, y: y, visible: true)
+            lastPenTime = CACurrentMediaTime()
+        }
+
+        private lazy var keyStrip: KeyStripView = {
+            let strip = KeyStripView()
+            strip.onAction = { [weak self] in self?.receiver?.sendAction($0, phase: $1) }
+            addSubview(strip)
+            return strip
+        }()
+
+        /// Shown once this computer is known to take its keys.
+        private func layoutKeyStrip() {
+            let wanted = PencilSettings.isOn(PencilSettings.stripKey)
+                && receiver?.macInputFeatures.contains(HostAction.feature) == true
+            if !wanted, !subviews.contains(where: { $0 is KeyStripView }) { return }
+            if !wanted { keyStrip.releaseAll() }
+            keyStrip.isHidden = !wanted
+            keyStrip.place(in: bounds, insets: safeAreaInsets)
+        }
 
         private let cursorLayer: CALayer = {
             let layer = CALayer()
@@ -1094,6 +1142,7 @@ struct VideoLayerView: UIViewRepresentable {
             if blurView.superview == nil { addSubview(blurView) }
             blurView.frame = bounds
             positionToolBadge()
+            layoutKeyStrip()
             CATransaction.begin()
             if holdBegan {
                 CATransaction.setAnimationDuration(0.25)
@@ -1129,7 +1178,7 @@ struct VideoLayerView: UIViewRepresentable {
         /// or, while a stale frame is held, the rect that covers the view.
         fileprivate var videoPointSize: CGSize? { videoRect()?.size }
 
-        private func videoRect() -> CGRect? {
+        fileprivate func videoRect() -> CGRect? {
             guard let video = receiver?.videoSize, video != .zero,
                   bounds.width > 0, bounds.height > 0 else { return nil }
             let fit = min(bounds.width / video.width, bounds.height / video.height)
@@ -1141,7 +1190,14 @@ struct VideoLayerView: UIViewRepresentable {
                           width: size.width, height: size.height)
         }
 
+        /// The computer's idea of where the pointer is. It trails the pen, so
+        /// it counts again only once the pen has been gone for a moment.
         func moveCursor(x: Double, y: Double, visible: Bool) {
+            guard CACurrentMediaTime() - lastPenTime > 0.25 else { return }
+            placeCursor(x: x, y: y, visible: visible)
+        }
+
+        private func placeCursor(x: Double, y: Double, visible: Bool) {
             cursorNorm = CGPoint(x: x, y: y)
             cursorVisible = visible
             CATransaction.begin()
@@ -1206,6 +1262,7 @@ struct VideoLayerView: UIViewRepresentable {
             case .began:
                 stopMomentum()
                 twoFingerActive = true
+                gestureTransformed = pinchGate.isOpen || rotateGate.isOpen
                 // Start from where recognition happened: the slop the fingers
                 // travelled before it would otherwise land as one jump.
                 lastPan = recognizer.translation(in: self)
@@ -1226,6 +1283,7 @@ struct VideoLayerView: UIViewRepresentable {
                 // Deltas in video pixels, natural-scrolling direction.
                 let dx = (t.x - lastPan.x) / scale, dy = (t.y - lastPan.y) / scale
                 lastPan = t
+                if pinchGate.isOpen || rotateGate.isOpen { pointAtFingers(recognizer) }
                 if scrollPhased {
                     receiver?.sendScroll(dx: dx, dy: dy, phase: scrollStarted ? "changed" : "began")
                     scrollStarted = true
@@ -1237,7 +1295,7 @@ struct VideoLayerView: UIViewRepresentable {
                 guard scrollPhased, scrollStarted else { return }
                 scrollStarted = false
                 receiver?.sendScroll(dx: 0, dy: 0, phase: "ended")
-                if recognizer.state == .ended {
+                if recognizer.state == .ended, !gestureTransformed {
                     startMomentum(velocity: recognizer.velocity(in: self), videoScale: scale)
                 }
             }
@@ -1313,8 +1371,6 @@ struct VideoLayerView: UIViewRepresentable {
         /// moves and drags the pointer like a mouse.
         static let oneFingerScrollKey = "oneFingerScroll"
 
-        private var lastPinchScale: CGFloat = 1
-
         /// A Mac without `magnify` would drop the pinch, so don't let it take
         /// two fingers away from scrolling there.
         override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
@@ -1330,52 +1386,53 @@ struct VideoLayerView: UIViewRepresentable {
             return super.gestureRecognizerShouldBegin(recognizer)
         }
 
-        /// Lets pinch and rotation run together, and nothing else.
+        /// Lets pan, pinch and rotation run together, and nothing else.
         final class PinchRotateDelegate: NSObject, UIGestureRecognizerDelegate {
             func gestureRecognizer(_ a: UIGestureRecognizer,
                                    shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool {
                 let pair: (UIGestureRecognizer) -> Bool = {
                     $0 is UIPinchGestureRecognizer || $0 is UIRotationGestureRecognizer
+                        || $0 is UIPanGestureRecognizer
                 }
                 return pair(a) && pair(b)
             }
         }
         let pinchRotateDelegate = PinchRotateDelegate()
 
-        /// Rotation below this is the wobble of a pinch, not a turn: a
-        /// trackpad ignores it too, so a zoom doesn't also tilt the image.
-        private let rotateDeadZone: CGFloat = .pi / 18   // 10°
-        private var lastRotation: CGFloat = 0
-        private var rotateStarted = false
+        /// 7° of turn, 4% of zoom: less is the wobble of a pan.
+        private var rotateGate = GestureGate(threshold: .pi / 180 * 7)
+        private var pinchGate = GestureGate(threshold: 0.04)
+        /// This two-finger gesture zoomed or turned, so lifting it is not a flick.
+        private var gestureTransformed = false
+
+        /// The Mac zooms and turns around the pointer. While the fingers also
+        /// move the canvas, the pointer has to travel with them.
+        private func pointAtFingers(_ recognizer: UIGestureRecognizer) {
+            guard recognizer.numberOfTouches >= 2, let n = normalized(recognizer.location(in: self)) else { return }
+            lastNorm = n
+            receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
+        }
 
         /// UIKit rotation is radians, clockwise positive; the Mac wants
         /// degrees, counterclockwise positive (NSEvent.rotation).
-        private static func macDegrees(_ radians: CGFloat) -> Double { -Double(radians) * 180 / .pi }
+        private static func macDegrees(_ radians: Double) -> Double { -radians * 180 / .pi }
 
         @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) {
             switch recognizer.state {
             case .began, .changed:
-                if !rotateStarted {
-                    guard abs(recognizer.rotation) >= rotateDeadZone else { return }
+                switch rotateGate.update(Double(recognizer.rotation)) {
+                case .waiting: return
+                case .began:
                     stopMomentum()
-                    if let n = normalized(recognizer.location(in: self)) {
-                        lastNorm = n
-                        receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
-                    }
-                    rotateStarted = true
-                    lastRotation = recognizer.rotation
-                    receiver?.sendRotate(phase: "began", rotation: Self.macDegrees(recognizer.rotation))
-                    return
+                    gestureTransformed = true
+                    pointAtFingers(recognizer)
+                    receiver?.sendRotate(phase: "began", rotation: 0)
+                case .changed(let radians):
+                    receiver?.sendRotate(phase: "changed", rotation: Self.macDegrees(radians))
                 }
-                let delta = recognizer.rotation - lastRotation
-                lastRotation = recognizer.rotation
-                receiver?.sendRotate(phase: "changed", rotation: Self.macDegrees(delta))
-            case .ended:
-                if rotateStarted { receiver?.sendRotate(phase: "ended", rotation: 0) }
-                rotateStarted = false
             default:
-                if rotateStarted { receiver?.sendRotate(phase: "cancelled", rotation: 0) }
-                rotateStarted = false
+                guard rotateGate.close() else { return }
+                receiver?.sendRotate(phase: recognizer.state == .ended ? "ended" : "cancelled", rotation: 0)
             }
         }
 
@@ -1454,34 +1511,41 @@ struct VideoLayerView: UIViewRepresentable {
 
         @objc func didPinch(_ recognizer: UIPinchGestureRecognizer) {
             switch recognizer.state {
-            case .began:
-                stopMomentum()
-                // The Mac magnifies the window under the pointer: put it on the pinch.
-                if let n = normalized(recognizer.location(in: self)) {
-                    lastNorm = n
-                    receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
+            case .began, .changed:
+                // In logarithms equal steps are equal zoom, in and out alike.
+                switch pinchGate.update(log(Double(max(recognizer.scale, 0.01)))) {
+                case .waiting: return
+                case .began:
+                    stopMomentum()
+                    gestureTransformed = true
+                    pointAtFingers(recognizer)
+                    receiver?.sendMagnify(phase: "began", magnification: 0)
+                case .changed(let step):
+                    // Relative change, so the Mac's running product equals the pinch.
+                    receiver?.sendMagnify(phase: "changed", magnification: exp(step) - 1)
                 }
-                lastPinchScale = 1
-                fallthrough
-            case .changed:
-                // Relative change, so the Mac's running product equals the pinch.
-                let m = recognizer.scale / lastPinchScale - 1
-                lastPinchScale = recognizer.scale
-                receiver?.sendMagnify(phase: recognizer.state == .began ? "began" : "changed",
-                                      magnification: m)
-            case .ended:
-                receiver?.sendMagnify(phase: "ended", magnification: 0)
             default:
-                receiver?.sendMagnify(phase: "cancelled", magnification: 0)
+                guard pinchGate.close() else { return }
+                receiver?.sendMagnify(phase: recognizer.state == .ended ? "ended" : "cancelled", magnification: 0)
             }
         }
 
         @objc func didTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
+            let assigned = PencilSettings.assignment(PencilSettings.twoFingerTapKey)
+            if assigned != .host(.rightClick), receiver?.macInputFeatures.contains(HostAction.feature) == true {
+                if recognizer.state == .ended { inputEngine.perform(assigned) }
+                return
+            }
             guard recognizer.state == .ended, receiver?.macSupportsTouchButtons == true,
                   let n = normalized(recognizer.location(in: self)) else { return }
             lastNorm = n
             press(at: n, button: "right")
             receiver?.sendTouch(phase: "ended", x: n.x, y: n.y, button: "right")
+        }
+
+        @objc func didThreeFingerTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            inputEngine.perform(PencilSettings.assignment(PencilSettings.threeFingerTapKey))
         }
 
         // A press is only a click once we know a second finger is not coming.
@@ -1548,6 +1612,9 @@ struct VideoLayerView: UIViewRepresentable {
         private var intent = FingerIntent.deciding
         /// Fixed per press: the touchscreen-style rules apply to this one.
         private var touchScrolls = false
+        /// This finger pans and never clicks: a tap with a brush selected would
+        /// otherwise leave a dot on the canvas.
+        private var navigatesOnly = false
         private var fingerScrollStarted = false
         private var lastFingerPoint = CGPoint.zero
         /// Recent (timestamp, location) samples for the lift-off velocity.
@@ -1564,7 +1631,7 @@ struct VideoLayerView: UIViewRepresentable {
         /// The finger stayed put for `longPressDelay`: from now on moving drags
         /// with the button down, lifting is a secondary click.
         private func armHold() {
-            guard intent == .deciding, pendingDown != nil else { return }
+            guard intent == .deciding, pendingDown != nil, !navigatesOnly else { return }
             intent = .held
             holdTimer = nil
             secondaryClickFeedback.impactOccurred()
@@ -1641,7 +1708,8 @@ struct VideoLayerView: UIViewRepresentable {
                 let moved = hypot(location.x - pendingDownPoint.x, location.y - pendingDownPoint.y)
                 switch intent {
                 case .deciding:
-                    if moved > dragSlop { beginFingerScroll(at: location, time: touch.timestamp) }
+                    // The finger left over from a two-finger gesture has no press.
+                    if pendingDown != nil, moved > dragSlop { beginFingerScroll(at: location, time: touch.timestamp) }
                 case .scrolling:
                     continueFingerScroll(touch, event)
                 case .held:
@@ -1660,6 +1728,7 @@ struct VideoLayerView: UIViewRepresentable {
                 }
                 switch intent {
                 case .deciding:
+                    if navigatesOnly { break }
                     // A tap: nothing was posted yet, so post the whole click now.
                     commitPendingDown()
                     if downSent { receiver?.sendTouch(phase: "ended", x: norm.x, y: norm.y) }
@@ -1718,9 +1787,10 @@ struct VideoLayerView: UIViewRepresentable {
             if phase == "began" {
                 // A Pencil in Scroll mode always gets the touchscreen rules;
                 // the finger setting is for fingers.
+                navigatesOnly = !isPencil(touch) && PencilSettings.isOn(PencilSettings.fingersNavigateKey)
                 touchScrolls = (receiver?.macSupportsTouchButtons ?? false)
                     && (receiver?.macSupportsScrollPhase ?? false)
-                    && (isPencil(touch)
+                    && (isPencil(touch) || navigatesOnly
                         || UserDefaults.standard.object(forKey: Self.oneFingerScrollKey) as? Bool ?? true)
             }
             if touchScrolls {
@@ -1852,6 +1922,18 @@ struct VideoLayerView: UIViewRepresentable {
             return isFinger(touch) && scrollingPencils.isEmpty
         }
 
+        /// Fingers that landed as a palm would; ignored until they lift.
+        private var restingFingers: Set<ObjectIdentifier> = []
+        /// Points. A fingertip is around 20, the side of a hand 50 and up.
+        private static let palmRadius: CGFloat = 45
+
+        private func dropFingerPress() {
+            guard pendingDown != nil || downSent || intent != .deciding else { return }
+            if intent == .scrolling { endFingerScroll(liftedAt: nil) }
+            if downSent { receiver?.sendTouch(phase: "cancelled", x: lastNorm.x, y: lastNorm.y) }
+            discardPendingDown()
+        }
+
         private func routeTouches(_ phase: String, _ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
             let touches = touches.subtracting(routePassthrough(phase, touches, event))
             guard !touches.isEmpty else { return }
@@ -1878,15 +1960,27 @@ struct VideoLayerView: UIViewRepresentable {
             let usePencilWire = receiver?.macSupportsPencilWire ?? false
 
             if !pencil.isEmpty {
+                // The palm often lands before the tip. Take its press back.
+                if phase == "began" { dropFingerPress() }
                 if usePencilWire {
                     inputEngine.handle(pencil, event: event, ended: ended)
                 } else {
                     sendPencilAsTouch(phase, pencil, event)
                 }
             }
-            // Palm rejection: ignore resting fingers while the pen is down.
-            if !finger.isEmpty && !inputEngine.hasActivePen {
-                send(phase, finger, event)
+            // Palm rejection: ignore resting fingers while the pen is down, and
+            // new ones just after it lifts or while it hovers.
+            if phase == "began", !finger.isEmpty {
+                let penNear = CACurrentMediaTime() - lastPenTime < 0.4
+                for touch in finger where penNear || touch.majorRadius > Self.palmRadius {
+                    restingFingers.insert(ObjectIdentifier(touch))
+                }
+            }
+            let resting = finger.filter { restingFingers.contains(ObjectIdentifier($0)) }
+            if ended { resting.forEach { restingFingers.remove(ObjectIdentifier($0)) } }
+            let acting = finger.subtracting(resting)
+            if !acting.isEmpty && !inputEngine.hasActivePen {
+                send(phase, acting, event)
             }
         }
 
@@ -1915,245 +2009,5 @@ private final class MomentumTarget {
     @objc func tick(_ link: CADisplayLink) {
         guard let view else { link.invalidate(); return }
         view.momentumTick(link)
-    }
-}
-
-// MARK: - Apple Pencil capture
-
-/// Captures Apple Pencil hover and stroke on a host view.
-/// Finger touches stay on VideoView's existing `touch` wire path.
-///
-/// TODO: Capture Apple Pencil Pro barrel roll (UIKit rollAngle, iOS 17.5+) once
-/// hardware is available for testing.
-final class InputCaptureEngine: NSObject {
-    var onPencil: ((_ phase: String, _ x: Double, _ y: Double,
-                    _ pressure: Double, _ azimuth: Double, _ altitude: Double,
-                    _ roll: Double, _ tool: PencilTool,
-                    _ touchTime: TimeInterval, _ predicted: Bool, _ strokePredicts: Bool) -> Void)?
-    var onProximity: ((_ entering: Bool, _ x: Double, _ y: Double, _ tool: PencilTool) -> Void)?
-    /// Called when Apple Pencil double-tap flips the tool.
-    var onToolChanged: ((PencilTool) -> Void)?
-    /// Whether the connected Mac takes the eraser (`welcome.input` has "eraser").
-    var canSwitchTool: () -> Bool = { false }
-
-    /// Settings: the mode the Pencil starts in (false = Draw).
-    static let pencilStartsScrollingKey = "pencilStartsScrolling"
-    /// Settings: send UIKit's predicted Pencil sample after each move. Read
-    /// live; `-pencilPrediction YES|NO` on the command line overrides it.
-    static let pencilPredictionKey = "pencilPrediction"
-    /// Whether the stroke in progress sends predictions under the probe's
-    /// per-stroke alternation (`-pencilProbePredictAlternate YES`, real mode).
-    private var alternateStrokePredicts = false
-    private var strokeCount = 0
-    /// Scroll mode: the Pencil takes the finger rules (drag scrolls, tap
-    /// clicks, hold then drag presses). Draw mode: it is a tablet pen.
-    /// Squeeze (Apple Pencil Pro) switches.
-    private(set) var pencilScrolls = UserDefaults.standard.bool(forKey: pencilStartsScrollingKey)
-    /// Called when squeeze switches the mode (true = Scroll).
-    var onPencilModeChanged: ((Bool) -> Void)?
-    /// Whether the connected Mac has the touchscreen rules Scroll mode needs.
-    var canScroll: () -> Bool = { false }
-
-    /// True while at least one pen contact is on the glass (palm rejection).
-    var hasActivePen: Bool { !activePens.isEmpty }
-
-    /// Map a point in the host view to normalized video coordinates.
-    var normalize: ((CGPoint) -> (x: Double, y: Double)?)?
-
-    private weak var hostView: UIView?
-    private var activePens: Set<UInt64> = []
-    private var proximityActive = false
-    /// The Pencil end in use. Double-tap or squeeze flips it, as in iPad
-    /// drawing apps; the Mac sees a pen flipped over to its eraser.
-    private(set) var tool = PencilTool.pen
-    /// A flip asked for mid-stroke, applied at the lift.
-    private var pendingFlip = false
-    private var lastPoint: (x: Double, y: Double) = (0.5, 0.5)
-
-    /// The tool on the wire: the pen unless this Mac knows the eraser.
-    private var wireTool: PencilTool { canSwitchTool() ? tool : .pen }
-
-    func install(on view: UIView) {
-        hostView = view
-        view.isMultipleTouchEnabled = true
-
-        // Hover tilt/azimuth on the recognizer is iOS 16.4. Pencil hover needs
-        // an M2 iPad Pro or newer, which never runs anything older, so
-        // skipping the recognizer below 16.4 loses nothing on those devices.
-        if #available(iOS 16.4, *) {
-            let hover = UIHoverGestureRecognizer(target: self, action: #selector(hoverChanged(_:)))
-            hover.allowedTouchTypes = [UITouch.TouchType.pencil.rawValue as NSNumber]
-            view.addGestureRecognizer(hover)
-        }
-        let interaction = UIPencilInteraction()
-        interaction.delegate = self
-        view.addInteraction(interaction)
-    }
-
-    /// 0...1 over the Pencil's whole range. `force` is 1.0 at an average
-    /// touch and a Pencil reaches ~4.17 (`maximumPossibleForce`), so clamping
-    /// raw force at 1 saturated a quarter of the way in.
-    private static func pressure(_ touch: UITouch) -> Double {
-        let maximum = touch.maximumPossibleForce
-        guard maximum > 0 else { return 0 }
-        return min(max(Double(touch.force / maximum), 0), 1)
-    }
-
-    /// Barrel roll in radians: Apple Pencil Pro on iPadOS 17.5+, else 0.
-    private static func roll(_ touch: UITouch) -> Double {
-        if #available(iOS 17.5, *) { return Double(touch.rollAngle) }
-        return 0
-    }
-
-    @objc private func hoverChanged(_ gr: UIHoverGestureRecognizer) {
-        guard #available(iOS 16.4, *) else { return }
-        guard activePens.isEmpty, let view = hostView else { return }
-        guard let n = normalize?(gr.location(in: view)) else { return }
-        lastPoint = n
-        switch gr.state {
-        case .began:
-            openProximity(x: n.x, y: n.y)
-            fallthrough
-        case .changed:
-            let azimuth = Double(gr.azimuthAngle(in: view))
-            let altitude = Double(gr.altitudeAngle)
-            var roll = 0.0
-            if #available(iOS 17.5, *) { roll = Double(gr.rollAngle) }
-            onPencil?("hover", n.x, n.y, 0, azimuth, altitude, roll, wireTool,
-                      CACurrentMediaTime(), false, false)
-        case .ended, .cancelled, .failed:
-            guard activePens.isEmpty else { return }
-            closeProximity(x: n.x, y: n.y)
-        default:
-            break
-        }
-    }
-
-    func handle(_ touches: Set<UITouch>, event: UIEvent?, ended: Bool) {
-        guard hostView != nil else { return }
-        for touch in touches where touch.type == .pencil {
-            emitPen(touch, event: event, ended: ended)
-        }
-    }
-
-    private func openProximity(x: Double, y: Double) {
-        guard !proximityActive else { return }
-        proximityActive = true
-        onProximity?(true, x, y, wireTool)
-    }
-
-    private func closeProximity(x: Double, y: Double) {
-        guard proximityActive else { return }
-        proximityActive = false
-        onProximity?(false, x, y, wireTool)
-    }
-
-    private func emitPen(_ touch: UITouch, event: UIEvent?, ended: Bool) {
-        guard let view = hostView else { return }
-        let id = UInt64(bitPattern: Int64(ObjectIdentifier(touch).hashValue))
-        let loc = touch.location(in: view)
-        guard let n = normalize?(loc) else { return }
-        let (nx, ny) = (n.x, n.y)
-        lastPoint = n
-
-        let pressure = Self.pressure(touch)
-        let azimuth = Double(touch.azimuthAngle(in: view))
-        let altitude = Double(touch.altitudeAngle)
-        let roll = Self.roll(touch)
-
-        let alternates = PencilProbe.predictAlternates
-        if !ended && !activePens.contains(id) {
-            activePens.insert(id)
-            if alternates {
-                strokeCount += 1
-                alternateStrokePredicts = strokeCount % 2 == 1   // on, off, on, ...
-            }
-            openProximity(x: nx, y: ny)
-            onPencil?("down", nx, ny, pressure, azimuth, altitude, roll, wireTool,
-                      touch.timestamp, false, predicting(alternates))
-            return
-        }
-
-        if !ended {
-            let predicts = predicting(alternates)
-            for c in event?.samples(for: touch) ?? [touch] {
-                guard let cn = normalize?(c.location(in: view)) else { continue }
-                onPencil?("move", cn.x, cn.y, Self.pressure(c),
-                          Double(c.azimuthAngle(in: view)), Double(c.altitudeAngle),
-                          Self.roll(c), wireTool, c.timestamp, false, predicts)
-            }
-            // UIKit's guess for ~1 frame ahead, sent as a move flagged
-            // predicted. The Mac can't take it back; the next real sample
-            // corrects the pointer. Never on down, up or hover.
-            if predicts, let p = event?.predictedTouches(for: touch)?.last,
-               let pn = normalize?(p.location(in: view)) {
-                onPencil?("move", pn.x, pn.y, Self.pressure(p),
-                          Double(p.azimuthAngle(in: view)), Double(p.altitudeAngle),
-                          Self.roll(p), wireTool, p.timestamp, true, true)
-            }
-            return
-        }
-
-        defer { activePens.remove(id) }
-        onPencil?("up", nx, ny, 0, azimuth, altitude, roll, wireTool,
-                  touch.timestamp, false, predicting(alternates))
-        closeProximity(x: nx, y: ny)
-        if pendingFlip {
-            pendingFlip = false
-            DispatchQueue.main.async { [weak self] in self?.flipTool() }
-        }
-    }
-
-    /// Whether this stroke predicts: the setting, read live, or the probe's
-    /// alternation when that is on.
-    private func predicting(_ alternates: Bool) -> Bool {
-        alternates ? alternateStrokePredicts : UserDefaults.standard.bool(forKey: Self.pencilPredictionKey)
-    }
-
-    /// Double-tap. Mid-stroke the flip waits for the lift, so a stroke never
-    /// changes ends halfway.
-    fileprivate func requestFlip() {
-        guard canSwitchTool() else { return }
-        if hasActivePen { pendingFlip.toggle(); return }
-        flipTool()
-    }
-
-    private func flipTool() {
-        tool = tool == .pen ? .eraser : .pen
-        Log.info("pencil tool: \(tool.rawValue) (double-tap)")
-        onToolChanged?(tool)
-        // Hovering: re-announce proximity so the Mac flips the stylus now,
-        // and the app's cursor shows the eraser before it touches.
-        if proximityActive { onProximity?(true, lastPoint.x, lastPoint.y, wireTool) }
-    }
-}
-
-extension InputCaptureEngine: UIPencilInteractionDelegate {
-    /// iPadOS 17.5+ (Apple Pencil 2 and Pro).
-    @available(iOS 17.5, *)
-    func pencilInteraction(_ interaction: UIPencilInteraction,
-                           didReceiveTap tap: UIPencilInteraction.Tap) {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
-        requestFlip()
-    }
-
-    /// Before iPadOS 17.5. Later systems call the method above instead.
-    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        if #available(iOS 17.5, *) { return }
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
-        requestFlip()
-    }
-
-    /// Apple Pencil Pro squeeze: one switch between Scroll and Draw mode per
-    /// squeeze, on release. A touch already down keeps the mode it began in.
-    @available(iOS 17.5, *)
-    func pencilInteraction(_ interaction: UIPencilInteraction,
-                           didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
-        guard squeeze.phase == .ended,
-              UIPencilInteraction.preferredSqueezeAction != .ignore,
-              canScroll() else { return }
-        pencilScrolls.toggle()
-        Log.info("pencil mode: \(pencilScrolls ? "scroll" : "draw") (squeeze)")
-        onPencilModeChanged?(pencilScrolls)
     }
 }

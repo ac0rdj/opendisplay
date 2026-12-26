@@ -74,7 +74,7 @@ targets:
         # verifies update signatures against this public key before installing.
         SUPublicEDKey: rYxlIePmwzi2bRo/qIsuY2TqTnQ34li2gQhJpGBiumw=
         # Check for updates automatically in the background on a schedule.
-        SUEnableAutomaticChecks: true
+        SUEnableAutomaticChecks: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.peetzweg.opensidecar.mac
@@ -176,6 +176,9 @@ targets:
       - Mac/MacSender.swift
       - Mac/VirtualDisplay.swift
       - Mac/InputInjector.swift
+      - Mac/HostActionKeys.swift
+      - Mac/PenLaneClient.swift
+      - Mac/TileLane.swift
       - Mac/ChromeTouchBridge.swift
       - Mac/Usbmux.swift
       - Mac/TestPatternWindow.swift
@@ -194,6 +197,13 @@ targets:
       - Mac/BrightnessControl.swift
       - Shared/AppStore.swift
       - Shared/PencilProbe.swift
+      - Shared/TileStream.swift
+      - Shared/RemotePicture.swift
+      - Shared/GhostInk.swift
+      - Shared/GestureGate.swift
+      - Shared/PenCurve.swift
+      - Shared/HostAction.swift
+      - Shared/PenLane.swift
       - Shared/LinkTest.swift
       - Shared/ProResStream.swift
       - Shared/MediaControls.swift

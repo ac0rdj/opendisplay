@@ -60,6 +60,9 @@ struct PerfOverlay: View {
                     // the only number that includes display vsync.
                     metric("photon", String(format: "%.0f ms", stats.photonP50))
                 }
+                if stats.inkP50 > 0 {
+                    metric("pen→ink", String(format: "%.0f ms", stats.inkP50))
+                }
                 if stats.inputP50 > 0 {
                     // touch→CGEvent on the Mac; full touch-to-photon adds
                     // the render+capture wait and one e2e on top.

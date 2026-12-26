@@ -222,7 +222,21 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var lastHello: PhoneInfo?
     private var helloContinuation: CheckedContinuation<PhoneInfo, Error>?
-    private var inputInjector: InputInjector?
+    private var inputInjector: InputInjector? {
+        didSet {
+            let injector = inputInjector
+            penInjector.withLock { $0 = injector }
+        }
+    }
+    // The pen's own connection (Shared/PenLane.swift); on `queue`. It injects
+    // from its own queue, hence the locked reference.
+    private var penLane: PenLaneClient?
+    private let penInjector = OSAllocatedUnfairLock<InputInjector?>(uncheckedState: nil)
+    // Small changes as lossless tiles instead of video (Mac/TileLane.swift);
+    // on `queue`. Nil when the receiver does not draw them.
+    private var tileLane: TileLane?
+    private var tilesHeld = false
+    private var tileRefineTimer: DispatchSourceTimer?
 
     // Liveness: both sides ping every 2s; if nothing arrives for 5s the link
     // is half-open (e.g. usbmuxd accepted but the device is gone) — reconnect.
@@ -844,10 +858,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     return VirtualDisplay(name: displayName,
                                           pointsWide: pointsWide, pointsHigh: pointsHigh,
                                           scale: bootstrapCanvas.scale,
-                                          refreshRate: VideoStreamConfiguration.displayRefreshRate(
-                                              displayMaxFrameRate: info.displayMaxFrameRate,
-                                              receiverCapabilities: info.videoCaps,
-                                              rateCap: proresCap),
+                                          refreshRate: Self.compositingRate(for: info, rateCap: proresCap),
                                           colorP3: self.streamIsP3,
                                           descriptorMaxPixelsPerAxis: canvasPlan.descriptorMaxPixelsPerAxis,
                                           sizeInMillimeters: mm,
@@ -949,7 +960,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         try ensureActiveDisplay(vd)
-        inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff)
+        inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff,
+                                          steadyLink: isWired)
         try await startCapture(display: captureDisplay,
                                sourcePixelsWide: vd.pixelsWide,
                                sourcePixelsHigh: vd.pixelsHigh,
@@ -1195,7 +1207,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                receiver: info)
         try ensureActiveDisplay(vd)
         if dimensionsChanged {
-            inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff)
+            inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff,
+                                          steadyLink: isWired)
         }
 
         if dimensionsChanged, UserDefaults.standard.bool(forKey: "testPattern") {
@@ -1231,7 +1244,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                    sourcePixelsHigh: canvas.pixelsHigh,
                                    receiver: info)
             try ensureActiveDisplay(vd)
-            inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff)
+            inputInjector = InputInjector(displayID: vd.displayID, pointerHandoff: pointerHandoff,
+                                          steadyLink: isWired)
             return true
         } catch {
             try ensureActiveDisplay(vd)
@@ -1580,6 +1594,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         stopCursorPositionEcho()
         queue.async { [weak self] in self?.stopTouchRegions() }
         inputInjector?.endScrollGestures()
+        inputInjector?.releaseEverything()
         pointerHandoff?.returnPointer()
         cursorImageTimer?.cancel()
         cursorImageTimer = nil
@@ -1594,6 +1609,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.closeCursorChannel()
             self?.audioForwarder?.stop()
             self?.audioForwarder = nil
+            self?.penLane?.stop()
+            self?.penLane = nil
+            self?.cancelTileRefinement()
+            self?.tileLane = nil
             self?.stopUpgradeProbing()
             self?.captureRecoveryWork?.cancel()
             self?.captureRecoveryWork = nil
@@ -1913,6 +1932,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         consecutiveRefusals = 0
         disconnectedSince = nil
         needsKeyframe = true   // new peer needs SPS/PPS + IDR
+        tileLane?.forget()
         resetFrameRateLimiterForReconnect()
         // Announce an already-running stream before enabling frame sends on
         // this socket, so the announcement is the first thing the new peer
@@ -2797,6 +2817,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if let json = try? JSONSerialization.data(withJSONObject: obj),
                let line = String(data: json, encoding: .utf8) {
                 Log.info("PHONE-STATS \(line) | mac enc↓=\(dropsEncThisWindow) net↓=\(dropsNetThisWindow) pending=\(pendingSends)\(largestFrameNote())")
+                if let tiles = tileLane?.takeSummary() { Log.info(tiles) }
                 dropsEncThisWindow = 0
                 dropsNetThisWindow = 0
                 largestFrameThisWindow = 0
@@ -2825,6 +2846,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let conn = connection { refreshDirectLinkClassification(for: conn) }
                 Task { @MainActor in self.onHello?(info) }
                 updateAudioForwarding(for: info)
+                updatePenLane(for: info)
+                updateTileLane(for: info)
                 if let port = info.cursorPort {
                     openCursorChannel(port: port)
                 } else {
@@ -2923,40 +2946,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if let action = obj["action"] as? String {
                 inputInjector?.handleSystemAction(action)
             }
-        case "pencil":
-            // The iPad's synthetic probe strokes must never reach a real app:
-            // without the probe canvas up, drop them before injection.
-            if obj[PencilProbe.syntheticKey] as? Bool == true, !PencilProbeCanvas.isShowing { break }
-            if let phase = obj["phase"] as? String,
-               let x = obj["x"] as? Double,
-               let y = obj["y"] as? Double {
-                inputInjector?.handlePencil(
-                    phase: phase, x: x, y: y,
-                    pressure: obj["pressure"] as? Double ?? 0,
-                    azimuth: obj["azimuth"] as? Double ?? 0,
-                    altitude: obj["altitude"] as? Double ?? (.pi / 2),
-                    rotation: obj["rotation"] as? Double ?? 0,
-                    tool: (obj["tool"] as? String).flatMap(PencilTool.init(rawValue:)) ?? .pen,
-                    probeID: (obj[PencilProbe.idKey] as? Int).map(Int64.init))
-                // A predicted sample is a guess ahead of the real one: it moves
-                // the pointer, but its age says nothing about the link.
-                if obj[PencilWire.predictedKey] as? Bool != true, let t = obj["t"] as? Double {
-                    let delta = Date().timeIntervalSince1970 * 1000 - t
-                    if delta > -50, delta < 1000 {
-                        inputLatencies.append(max(delta, 0))
-                        if inputLatencies.count > 240 { inputLatencies.removeFirst(120) }
-                    }
-                }
-            }
-        case "proximity":
-            if obj[PencilProbe.syntheticKey] as? Bool == true, !PencilProbeCanvas.isShowing { break }
-            if let entering = obj["entering"] as? Bool,
-               let x = obj["x"] as? Double,
-               let y = obj["y"] as? Double {
-                inputInjector?.handleProximity(
-                    entering: entering, x: x, y: y,
-                    tool: (obj["tool"] as? String).flatMap(PencilTool.init(rawValue:)) ?? .pen)
-            }
+        case "pencil", "proximity", HostAction.messageType:
+            if let delay = Self.injectPen(obj, into: inputInjector) { noteInputLatency(delay) }
         case "kf":
             // The phone's decoder lost sync (e.g. it attached mid-GOP and
             // periodic keyframes are off) — force an IDR on the next frame.
@@ -3119,6 +3110,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // No receiver, or a pipeline stage is backed up: skip this frame.
         guard connectionReady else { return }
+        if offerToTileLane(pixelBuffer) { return }
         if shouldDropFrame(reason: "pending_encode") { return }  // encoder busy
         if shouldDropFrame(reason: "pending_sends") { return }   // TCP send queue full
 
@@ -3257,6 +3249,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Re-encode the most recent pixel buffer once backpressure clears.
     private func replayLastFrameAfterDrop() {
         guard !stopped, connectionReady, let pixelBuffer = lastPixelBuffer else { return }
+        if offerToTileLane(pixelBuffer) { return }
         if isPipelineBackedUp() {
             scheduleDropReplayTimer()
             return
@@ -3323,8 +3316,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // order. Frames encoded for a retired capture or connection are
             // dropped; `becomeReady` forces the next admitted frame to be an IDR.
             guard let self else { return }
+            defer { self.flushHeldTiles() }
             // A refused frame never reached the receiver: keep its IDR request.
             if case .failure = result {
+                self.tileLane?.forget()
                 // Not once the encoder is given up: the watchdog would
                 // replay the last frame for it every two seconds, for ever.
                 if forceKeyframe, !self.encoderUnavailableReported { self.needsKeyframe = true }
@@ -3346,6 +3341,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // Encode submission commits this frame to the pipeline; stale in-flight
             // encodes started before a drop won't reach here again, so cancel replay.
             cancelDropReplayTimer()
+            noteVideoFrameSubmitted(pixelBuffer)
         case .busy:
             // Only a caller that did not check backpressure first gets here
             // (the watchdog's keyframe replay). Keep the keyframe request and
@@ -3383,13 +3379,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                   self.captureGenerationNow == generation,
                   self.connectionGeneration == deliveryGeneration,
                   self.activeProRes === prores else { return }
+            defer { self.flushHeldTiles() }
             switch result {
             case .failure(let error):
+                self.tileLane?.forget()
                 self.disableProRes(prores, reason: "\(error)")
             case .success(let frame):
                 guard frame.data.count <= ProResStream.maxFrameBytes else {
                     // A few in a row means the content is too busy for the
                     // cable at this profile: back to HEVC, not a frozen picture.
+                    self.tileLane?.forget()
                     if prores.noteOversizeDrop() >= 3 {
                         self.disableProRes(prores, reason: "3 frames over \(ProResStream.maxFrameBytes / 1000) KB in a row")
                     }
@@ -3408,6 +3407,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         switch submission {
         case .submitted:
             cancelDropReplayTimer()
+            noteVideoFrameSubmitted(pixelBuffer)
         case .busy:
             prores.noteBusyDrop()
             scheduleDropReplayTimer()
@@ -3576,6 +3576,46 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Identify ourselves to the receiver: our protocol version, the oldest
     /// receiver version we still support, and the input features we handle.
+    /// One pen message: a sample, proximity, or a key or tool action. Any
+    /// queue. Returns how long a measured sample took from the iPad to here.
+    private static func injectPen(_ obj: [String: Any], into injector: InputInjector?) -> Double? {
+        // The iPad's synthetic probe strokes must never reach a real app:
+        // without the probe canvas up, drop them before injection.
+        if obj[PencilProbe.syntheticKey] as? Bool == true, !PencilProbeCanvas.isShowing { return nil }
+        if obj["type"] as? String == HostAction.messageType {
+            if let action = (obj["action"] as? String).flatMap(HostAction.init(rawValue:)),
+               let phase = (obj["phase"] as? String).flatMap(HostAction.Phase.init(rawValue:)) {
+                injector?.handleAction(action, phase: phase)
+            }
+            return nil
+        }
+        guard let x = obj["x"] as? Double, let y = obj["y"] as? Double else { return nil }
+        let tool = (obj["tool"] as? String).flatMap(PencilTool.init(rawValue:)) ?? .pen
+        if let entering = obj["entering"] as? Bool {
+            injector?.handleProximity(entering: entering, x: x, y: y, tool: tool)
+            return nil
+        }
+        guard let phase = obj["phase"] as? String else { return nil }
+        injector?.handlePencil(
+            phase: phase, x: x, y: y,
+            pressure: obj["pressure"] as? Double ?? 0,
+            azimuth: obj["azimuth"] as? Double ?? 0,
+            altitude: obj["altitude"] as? Double ?? (.pi / 2),
+            rotation: obj["rotation"] as? Double ?? 0,
+            tool: tool,
+            probeID: (obj[PencilProbe.idKey] as? Int).map(Int64.init))
+        // A predicted sample is a guess ahead of the real one: it moves
+        // the pointer, but its age says nothing about the link.
+        guard obj[PencilWire.predictedKey] as? Bool != true, let t = obj["t"] as? Double else { return nil }
+        let delta = Date().timeIntervalSince1970 * 1000 - t
+        return delta > -50 && delta < 1000 ? max(delta, 0) : nil
+    }
+
+    private func noteInputLatency(_ ms: Double) {
+        inputLatencies.append(ms)
+        if inputLatencies.count > 240 { inputLatencies.removeFirst(120) }
+    }
+
     private func sendWelcome() {
         let input = InputFeature.sender.map { "\"\($0)\"" }.joined(separator: ",")
         let actions = SystemAction.allCases.map { "\"\($0.rawValue)\"" }.joined(separator: ",")
@@ -3646,23 +3686,121 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             audioForwarder = nil
             return
         }
-        // The audio port is reached the way the main connection is: through
-        // usbmuxd on the cable, or the same host over the network.
-        let dial: AudioDial
-        switch transport {
-        case .usb(let udid, _):
-            dial = .usb(udid: udid)
-        case .tcp:
-            guard case .hostPort(let host, _)? = connection?.currentPath?.remoteEndpoint else {
-                Log.info("audio: no remote host for \(endpointName), no sound")
-                return
-            }
-            dial = .tcp(host: host)
-        case .accessory:
-            return
-        }
+        guard let dial = sideChannelDial() else { return }
         if audioForwarder == nil { audioForwarder = AudioForwarder(label: endpointName) }
         audioForwarder?.update(dial: dial, port: UInt16(port), token: token)
+    }
+
+    /// Dial, retarget or drop the pen's connection to match the hello (on `queue`).
+    private func updatePenLane(for info: PhoneInfo) {
+        guard let port = info.penPort, port > 0, port <= Int(UInt16.max),
+              let token = info.penToken, !token.isEmpty, let dial = sideChannelDial() else {
+            penLane?.stop()
+            penLane = nil
+            return
+        }
+        if penLane == nil {
+            let injector = penInjector
+            penLane = PenLaneClient(onMessage: { [weak self] message in
+                guard let delay = Self.injectPen(message, into: injector.withLock { $0 }) else { return }
+                self?.queue.async { self?.noteInputLatency(delay) }
+            }, onLost: { injector.withLock { $0 }?.releaseEverything() })
+        }
+        penLane?.update(dial: dial, port: UInt16(port), token: token)
+    }
+
+    /// Side connections go the way the main one does.
+    private func sideChannelDial() -> AudioDial? {
+        switch transport {
+        case .usb(let udid, _): return .usb(udid: udid)
+        case .tcp:
+            guard case .hostPort(let host, _)? = connection?.currentPath?.remoteEndpoint else { return nil }
+            return .tcp(host: host)
+        default: return nil
+        }
+    }
+
+    // MARK: - Lossless tiles
+
+    /// `-tileLane NO` on the command line turns tiles off, to compare.
+    private func updateTileLane(for info: PhoneInfo) {
+        let wanted = info.features?.contains(TileStream.helloFeature) == true
+            && UserDefaults.standard.object(forKey: "tileLane") as? Bool ?? true
+        guard wanted != (tileLane != nil) else { return }
+        cancelTileRefinement()
+        tilesHeld = false
+        guard wanted else { tileLane = nil; return }
+        let wired = isWired
+        tileLane = TileLane(limits: wired ? .cable : .network) { [weak self] in self?.sendFramedOnQueue($0) }
+        Log.info("tile lane on (\(wired ? "cable" : "network"))")
+    }
+
+    /// For `--selftest`.
+    var lastCapture: CVPixelBuffer? { queue.sync { lastPixelBuffer } }
+    var tileSummary: String? { queue.sync { tileLane?.takeSummary() } }
+
+    private var isWired: Bool {
+        if case .usb = transport { return true }
+        return currentPathDirectLink
+    }
+
+    private var videoInFlight: Bool { (activeProRes?.inFlight ?? encoder?.inFlight ?? 0) > 0 }
+
+    /// A receiver that draws tiles gets a 120 Hz desktop even when its own
+    /// panel runs at 60: an app's ink then waits half as long for WindowServer
+    /// to draw it, and the iPad shows the newest picture at each refresh. Video
+    /// frames keep the receiver's rate.
+    static func compositingRate(for info: PhoneInfo, rateCap: Int?) -> Int {
+        let rate = VideoStreamConfiguration.displayRefreshRate(
+            displayMaxFrameRate: info.displayMaxFrameRate, receiverCapabilities: info.videoCaps, rateCap: rateCap)
+        guard rateCap == nil, info.features?.contains(TileStream.helloFeature) == true,
+              UserDefaults.standard.object(forKey: "fastDesktop") as? Bool ?? true else { return rate }
+        return max(rate, VideoStreamConfiguration.maximumFramesPerSecond)
+    }
+
+    /// Whether tiles took care of this capture; if not, it goes to the encoder.
+    private func offerToTileLane(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        guard let tileLane, connectionReady, !needsKeyframe, peerAcceptsActiveCodec else { return false }
+        tilesHeld = false
+        switch tileLane.offer(pixelBuffer, linkBusy: videoInFlight || pendingSends >= 2) {
+        case .video:
+            return false
+        case .held:
+            tilesHeld = true
+        case .unchanged, .sent:
+            cancelDropReplayTimer()
+        }
+        return true
+    }
+
+    /// The link or the encoder came free: send what was held back for it.
+    private func flushHeldTiles() {
+        guard tilesHeld, let pixelBuffer = lastPixelBuffer else { return }
+        if !offerToTileLane(pixelBuffer) { replayLastFrameAfterDrop() }
+    }
+
+    private func noteVideoFrameSubmitted(_ pixelBuffer: CVPixelBuffer) {
+        guard let tileLane else { return }
+        tilesHeld = false
+        tileLane.noteVideoFrame(pixelBuffer)
+        cancelTileRefinement()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + TileLane.refineDelay, repeating: tileLane.refineInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self, let lane = self.tileLane, lane.needsRefinement else {
+                self?.cancelTileRefinement()
+                return
+            }
+            guard self.connectionReady, !self.needsKeyframe, !self.videoInFlight, self.pendingSends == 0 else { return }
+            lane.refineStep()
+        }
+        timer.resume()
+        tileRefineTimer = timer
+    }
+
+    private func cancelTileRefinement() {
+        tileRefineTimer?.cancel()
+        tileRefineTimer = nil
     }
 
     private func sendJSONFrame(_ json: String) {
@@ -3725,6 +3863,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             self.framesSent += 1
             self.bytesSent += frame.count
+            self.flushHeldTiles()
             // Report stats roughly once a second.
             let elapsed = Date().timeIntervalSince(self.statsWindowStart)
             if elapsed >= 1.0 {
