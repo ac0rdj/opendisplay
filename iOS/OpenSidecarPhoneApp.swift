@@ -577,10 +577,9 @@ final class ReceiverModel: ObservableObject {
         // iPads stay on H.264). Panels here fit H.264's raster anyway, so HEVC
         // buys quality per bit, which matters most over WiFi.
         var decodesHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
-        #if DEBUG
-        // The simulator has no hardware decoder; -forceHEVCOffer YES exercises
-        // the HEVC receive path there with software decode.
-        if UserDefaults.standard.bool(forKey: "forceHEVCOffer") { decodesHEVC = true }
+        #if targetEnvironment(simulator)
+        // Its H.264 decoder refuses the Mac's frames; HEVC works in software.
+        decodesHEVC = true
         #endif
         self.decodesHEVC = decodesHEVC
         receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(),
@@ -936,19 +935,27 @@ struct VideoLayerView: UIViewRepresentable {
         view.addGestureRecognizer(threeFingerTap)
         twoFingerTap.require(toFail: threeFingerTap)
 
-        // Pinch = trackpad magnify. Pan, pinch and rotate run together, so two
-        // fingers move, zoom and turn a canvas in one go as in an iPad app.
+        // Pan, zoom and turn run together, so two fingers move a canvas in one
+        // go as in an iPad app. UIKit's pinch and rotation only serve a trackpad.
+        let transform = TwoFingerTransform(target: view, action: #selector(VideoView.didTransform(_:)))
+        transform.cancelsTouchesInView = true
+        transform.delaysTouchesEnded = false
+        transform.allowedTouchTypes = [UITouch.TouchType.direct.rawValue as NSNumber]
+        transform.delegate = view.pinchRotateDelegate
+        view.addGestureRecognizer(transform)
+        let trackpadOnly = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
+
         let pinch = UIPinchGestureRecognizer(target: view, action: #selector(VideoView.didPinch(_:)))
         // A one-finger lift must not wait for the pinch to give up: held
         // back past the long-press delay, a tap would read as a hold.
         pinch.delaysTouchesEnded = false
-        pinch.allowedTouchTypes = fingerTypes
+        pinch.allowedTouchTypes = trackpadOnly
         view.addGestureRecognizer(pinch)
 
         // Rotate = trackpad rotate.
         let rotation = UIRotationGestureRecognizer(target: view, action: #selector(VideoView.didRotate(_:)))
         rotation.delaysTouchesEnded = false
-        rotation.allowedTouchTypes = fingerTypes
+        rotation.allowedTouchTypes = trackpadOnly
         rotation.delegate = view.pinchRotateDelegate
         pinch.delegate = view.pinchRotateDelegate
         view.addGestureRecognizer(rotation)
@@ -1378,6 +1385,7 @@ struct VideoLayerView: UIViewRepresentable {
             // two-finger scroll, pinch, rotate or tap on top of it.
             if !passthroughIDs.isEmpty,
                recognizer is UIPanGestureRecognizer || recognizer is UIPinchGestureRecognizer
+                || recognizer is TwoFingerTransform
                 || recognizer is UIRotationGestureRecognizer || recognizer is UITapGestureRecognizer {
                 return false
             }
@@ -1392,16 +1400,16 @@ struct VideoLayerView: UIViewRepresentable {
                                    shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool {
                 let pair: (UIGestureRecognizer) -> Bool = {
                     $0 is UIPinchGestureRecognizer || $0 is UIRotationGestureRecognizer
-                        || $0 is UIPanGestureRecognizer
+                        || $0 is UIPanGestureRecognizer || $0 is TwoFingerTransform
                 }
                 return pair(a) && pair(b)
             }
         }
         let pinchRotateDelegate = PinchRotateDelegate()
 
-        /// 7° of turn, 4% of zoom: less is the wobble of a pan.
-        private var rotateGate = GestureGate(threshold: .pi / 180 * 7)
-        private var pinchGate = GestureGate(threshold: 0.04)
+        /// 4° of turn, 3% of zoom: less is the wobble of a pan.
+        private var rotateGate = GestureGate(threshold: .pi / 180 * 4)
+        private var pinchGate = GestureGate(threshold: 0.03)
         /// This two-finger gesture zoomed or turned, so lifting it is not a flick.
         private var gestureTransformed = false
 
@@ -1417,10 +1425,17 @@ struct VideoLayerView: UIViewRepresentable {
         /// degrees, counterclockwise positive (NSEvent.rotation).
         private static func macDegrees(_ radians: Double) -> Double { -radians * 180 / .pi }
 
-        @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) {
+        @objc func didTransform(_ recognizer: TwoFingerTransform) {
+            if receiver?.macSupportsMagnify == true { zoom(recognizer.logScale, recognizer) }
+            if receiver?.macSupportsRotate == true { turn(recognizer.rotation, recognizer) }
+        }
+
+        @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) { turn(Double(recognizer.rotation), recognizer) }
+
+        private func turn(_ radians: Double, _ recognizer: UIGestureRecognizer) {
             switch recognizer.state {
             case .began, .changed:
-                switch rotateGate.update(Double(recognizer.rotation)) {
+                switch rotateGate.update(radians) {
                 case .waiting: return
                 case .began:
                     stopMomentum()
@@ -1510,10 +1525,14 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         @objc func didPinch(_ recognizer: UIPinchGestureRecognizer) {
+            zoom(log(Double(max(recognizer.scale, 0.01))), recognizer)
+        }
+
+        /// In logarithms equal steps are equal zoom, in and out alike.
+        private func zoom(_ logScale: Double, _ recognizer: UIGestureRecognizer) {
             switch recognizer.state {
             case .began, .changed:
-                // In logarithms equal steps are equal zoom, in and out alike.
-                switch pinchGate.update(log(Double(max(recognizer.scale, 0.01)))) {
+                switch pinchGate.update(logScale) {
                 case .waiting: return
                 case .began:
                     stopMomentum()
@@ -1872,7 +1891,9 @@ struct VideoLayerView: UIViewRepresentable {
         /// returns the touches it took (none when the gesture is local).
         private func routePassthrough(_ phase: String, _ touches: Set<UITouch>,
                                       _ event: UIEvent?) -> Set<UITouch> {
-            let fingers = touches.filter { $0.type == .direct }
+            let fingers = touches.filter {
+                $0.type == .direct && !restingFingers.contains(ObjectIdentifier($0))
+            }
             guard !fingers.isEmpty else { return [] }
             if passthroughIDs.isEmpty {
                 // Only a fresh gesture starts one: its first finger lands in a
@@ -1934,7 +1955,32 @@ struct VideoLayerView: UIViewRepresentable {
             discardPendingDown()
         }
 
+        /// Palm rejection: ignore fingers that land just after the pen lifts,
+        /// while it hovers, or with the side of a hand's radius.
+        private func noteResting(_ touches: Set<UITouch>) {
+            let penNear = CACurrentMediaTime() - lastPenTime < 0.4 || inputEngine.hasActivePen
+            for touch in touches where touch.type == .direct {
+                if penNear || touch.majorRadius > Self.palmRadius {
+                    restingFingers.insert(ObjectIdentifier(touch))
+                }
+            }
+        }
+
+        /// The palm often lands before the tip: take back what it started.
+        private func dropPassthrough() {
+            guard !passthroughIDs.isEmpty else { return }
+            restingFingers.formUnion(passthroughIDs.keys)
+            passthroughIDs = [:]
+            passthroughPoints = [:]
+            nextPassthroughID = 1
+            receiver?.sendTouches(phase: "cancelled", points: [])
+        }
+
         private func routeTouches(_ phase: String, _ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
+            if phase == "began" {
+                noteResting(touches)
+                if touches.contains(where: { isPencil($0) }) { dropPassthrough() }
+            }
             let touches = touches.subtracting(routePassthrough(phase, touches, event))
             guard !touches.isEmpty else { return }
             if phase == "began", inputEngine.pencilScrolls,
@@ -1966,14 +2012,6 @@ struct VideoLayerView: UIViewRepresentable {
                     inputEngine.handle(pencil, event: event, ended: ended)
                 } else {
                     sendPencilAsTouch(phase, pencil, event)
-                }
-            }
-            // Palm rejection: ignore resting fingers while the pen is down, and
-            // new ones just after it lifts or while it hovers.
-            if phase == "began", !finger.isEmpty {
-                let penNear = CACurrentMediaTime() - lastPenTime < 0.4
-                for touch in finger where penNear || touch.majorRadius > Self.palmRadius {
-                    restingFingers.insert(ObjectIdentifier(touch))
                 }
             }
             let resting = finger.filter { restingFingers.contains(ObjectIdentifier($0)) }

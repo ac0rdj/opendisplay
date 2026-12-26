@@ -296,7 +296,14 @@ final class StreamReceiver: ObservableObject {
 
     // Metal renderer path (experimental, "metalRenderer" setting): we decode
     // explicitly and hand BGRA buffers out; called on the receiver queue.
-    var onDecodedFrame: ((_ pixelBuffer: CVPixelBuffer, _ captureMs: Double?) -> Void)?
+    var onDecodedFrame: ((_ pixelBuffer: CVPixelBuffer, _ captureMs: Double?) -> Void)? {
+        // A new renderer has no picture yet, whatever was decoded before it.
+        didSet { queue.async { self.hasPicture = false } }
+    }
+    /// The renderer shows the stream's current picture, so tiles can go on
+    /// top. On `queue`. Without this a keyframe that failed to decode would
+    /// leave the screen black for as long as only tiles follow.
+    private var hasPicture = false
     /// Draws lossless tiles over the last decoded frame. On `queue`, in order
     /// with `onDecodedFrame`.
     var onTiles: ((TileStream.Update) -> Void)?
@@ -1733,6 +1740,7 @@ final class StreamReceiver: ObservableObject {
             requestKeyframeIfNeeded()
             return
         }
+        guard hasPicture else { return requestKeyframeIfNeeded() }
         sink(update)
         guard !update.refinement else { return }
         decodeWindow.append(nowMs - started)
@@ -1768,6 +1776,7 @@ final class StreamReceiver: ObservableObject {
         let r = linkTestDecoder.decodeToImage(codec: h.fourCC, width: h.width, height: h.height,
                                               frame: data.dropFirst(h.bodyOffset))
         if let imageBuffer = r.imageBuffer {
+            hasPicture = true
             if !loggedProResFirst {
                 loggedProResFirst = true
                 Log.info("prores: first frame \(h.fourCC) \(h.width)x\(h.height), decode \(String(format: "%.1f", r.ms)) ms")
@@ -2111,7 +2120,9 @@ final class StreamReceiver: ObservableObject {
                                                  captureMs: captureMs)
                 }
                 self.onDecodedFrame?(imageBuffer, captureMs)
+                self.hasPicture = true
             } else {
+                self.hasPicture = false
                 if self.decodeErrorCount % 60 == 0 {
                     Log.info("decode output error: \(status) imageBuffer=\(imageBuffer != nil)")
                 }

@@ -2,8 +2,9 @@ import Foundation
 
 /// Holds back a pinch or a turn until it is clearly meant, then passes on
 /// changes from that point. Two fingers panning always wobble a little; without
-/// this every pan would also zoom and tilt the canvas. Starting from the
-/// crossing point, not from zero, keeps the canvas from jumping.
+/// this every pan would also zoom and tilt the canvas. Only the
+/// threshold itself is held back: a fast turn that crosses it in one big step
+/// keeps the rest of that step.
 struct GestureGate {
     let threshold: Double
     private(set) var isOpen = false
@@ -18,7 +19,7 @@ struct GestureGate {
         guard isOpen else {
             guard abs(value) >= threshold else { return .waiting }
             isOpen = true
-            last = value
+            last = value < 0 ? -threshold : threshold
             return .began
         }
         defer { last = value }

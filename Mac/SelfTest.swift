@@ -55,7 +55,7 @@ final class SelfTest {
             say("SKIPPED: needs Screen Recording and Accessibility"); return 3
         }
         let deadline = Date().addingTimeInterval(600)
-        while Self.idleSeconds < 15 {
+        while UserDefaults.standard.integer(forKey: "selftestPort") == 0, Self.idleSeconds < 15 {
             guard Date() < deadline else { say("SKIPPED: the Mac is in use"); return 3 }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -64,11 +64,15 @@ final class SelfTest {
             sender?.stop()
             CGWarpMouseCursorPosition(home)
         }
-        startReceiver()
-        sender = MacSender(transport: .tcp(.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)),
+        // `-selftestPort 9000`: stream the canvas to a running receiver (the app
+        // in a simulator) instead, to look at its side.
+        let other = UInt16(clamping: UserDefaults.standard.integer(forKey: "selftestPort"))
+        if other == 0 { startReceiver() }
+        let port = NWEndpoint.Port(rawValue: other == 0 ? Self.port : other)!
+        sender = MacSender(transport: .tcp(.hostPort(host: "127.0.0.1", port: port)),
                            name: "Self test", mode: .extend, displaySerial: 0x5E1F)
         try? await sender.start()
-        guard await wait(12, { self.sender.virtualDisplayID != 0 && self.videoFrames > 0 }) else {
+        guard await wait(12, { self.sender.virtualDisplayID != 0 && (other != 0 || self.videoFrames > 0) }) else {
             check(false, "a picture arrives"); return 1
         }
         guard let screen = NSScreen.screens.first(where: {
@@ -79,6 +83,18 @@ final class SelfTest {
         self.canvas = canvas
         // Let the canvas appear and the picture settle and sharpen.
         try? await Task.sleep(for: .seconds(2))
+
+        if other != 0 {
+            // Zoom and turn go to the frontmost app only.
+            let front = NSWorkspace.shared.frontmostApplication
+            canvas.takeKeyboard()
+            defer { front?.activate() }
+            await canvas.showOff(seconds: 45) { self.say($0) }
+            say("events from the receiver: \(canvas.samples) pen, \(canvas.foreign) other, pan \(canvas.pan), zoom \(canvas.zoom), turn \(canvas.turn)")
+            if let tiles = sender.tileSummary { say(tiles) }
+            canvas.close()
+            return 0
+        }
 
         await strokes()
         await navigation(canvas)
@@ -99,7 +115,7 @@ final class SelfTest {
 
     private func startReceiver() {
         UserDefaults.standard.register(defaults: ["metalRenderer": true])
-        let hz = UserDefaults.standard.object(forKey: "selftestHz") as? Int ?? 60
+        let hz = max(60, UserDefaults.standard.integer(forKey: "selftestHz"))
         let r = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(), deviceKind: "iPad",
                                fallbackServiceName: "OpenDisplay self test",
                                hevcCapability: VideoCapability(codec: "hevc", maxWidth: 2360, maxHeight: 2360, maxFrameRate: hz))
@@ -170,6 +186,11 @@ final class SelfTest {
     /// Pan, zoom and turn in one gesture, as two fingers do.
     private func navigation(_ canvas: TestCanvas) async {
         canvas.resetGestures()
+        // Zoom and turn go to the frontmost app only.
+        let front = NSWorkspace.shared.frontmostApplication
+        canvas.takeKeyboard()
+        defer { front?.activate() }
+        try? await Task.sleep(for: .milliseconds(300))
         receiver.sendTouch(phase: "moved", x: 0.5, y: 0.5)
         receiver.sendScroll(dx: 0, dy: 0, phase: "began")
         receiver.sendMagnify(phase: "began", magnification: 0)
@@ -194,7 +215,7 @@ final class SelfTest {
     /// Once still, the received picture must equal the captured one.
     private func exactness() async {
         try? await Task.sleep(for: .seconds(2))
-        guard UserDefaults.standard.object(forKey: "tileLane") as? Bool ?? true else { return }
+        guard MacSender.isOnByDefault("tileLane") else { return }
         guard let truth = sender.lastCapture else { return check(false, "a capture to compare with") }
         var expected = RemotePicture()
         expected.setVideoFrame(truth)
@@ -213,13 +234,14 @@ final class SelfTest {
         func p(_ q: Double) -> String { ms.isEmpty ? "-" : String(format: "%.1f", ms[min(ms.count - 1, Int(Double(ms.count) * q))]) }
         check(ms.count > 60, "ink measured \(ms.count) times")
         check(canvas.samples == 6 * 241, "every pen sample reached the app (\(canvas.samples) of \(6 * 241))")
+        if canvas.foreign > 0 { say("note: \(canvas.foreign) mouse events from somebody using the Mac") }
         check(canvas.pressures.allSatisfy { abs($0 - 0.6) < 0.01 }, "pressure arrives unchanged")
         check(canvas.sawTilt && canvas.sawRotation, "tilt and barrel roll arrive")
         say("pen sample -> ink in the received picture: p50 \(p(0.5)) ms, p90 \(p(0.9)) ms, p99 \(p(0.99)) ms")
         say("pen sample -> event in the app: p50 \(String(format: "%.2f", canvas.median(canvas.inputMs))) ms")
         say("picture updates while drawing: \(tileUpdates) tiles, \(videoFrames) video frames")
         say("instant ink ready for \(ghostAsked == 0 ? 0 : ghostShown * 100 / ghostAsked)% of moves")
-        if let tiles = sender.tileSummary { say(tiles) }
+        if let tiles = sender.tileSummary { say("last seconds, " + tiles) }
         say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
     }
 }
@@ -232,6 +254,7 @@ private final class TestCanvas {
     private let panel: NSPanel
     private let view: InkView
     var samples: Int { view.samples }
+    var foreign: Int { view.foreign }
     var pressures: [Double] { view.pressures }
     var sawTilt: Bool { view.sawTilt }
     var sawRotation: Bool { view.sawRotation }
@@ -242,7 +265,7 @@ private final class TestCanvas {
     var gesturesOverlapped: Bool { view.order.contains("szr") || view.order.contains("zrs") || view.order.contains("rsz") }
 
     init(on screen: NSScreen) {
-        panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel = KeyPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         view = InkView(frame: CGRect(origin: .zero, size: screen.frame.size))
         panel.level = .screenSaver
         panel.isReleasedWhenClosed = false
@@ -253,11 +276,33 @@ private final class TestCanvas {
         NSEvent.isMouseCoalescingEnabled = false
     }
 
+    func takeKeyboard() {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     func close() { panel.orderOut(nil) }
+
+    /// Draws by itself, so a receiver has something moving to show.
+    /// Reports gestures as they arrive.
+    func showOff(seconds: Double, say: (String) -> Void) async {
+        let start = CACurrentMediaTime()
+        var last = ""
+        while case let t = CACurrentMediaTime() - start, t < seconds {
+            view.extend(to: CGPoint(x: 590 + cos(t * 3) * (100 + t * 6), y: 410 + sin(t * 3) * (100 + t * 6)))
+            let now = String(format: "pan %.0f,%.0f zoom %.2f turn %.1f", pan.x, pan.y, zoom, turn)
+            if now != last { say(String(format: "%.2fs ", t) + now + (NSApp.isActive ? "" : " (not frontmost)")); last = now }
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+    }
     func resetGestures() { view.pan = .zero; view.zoom = 1; view.turn = 0; view.order = "" }
     func median(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.sorted()[v.count / 2] }
 
+    /// Borderless windows refuse the keyboard, and with it gestures, unless told.
+    private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
+
     private final class InkView: NSView {
+        var foreign = 0
         var samples = 0, pressures: [Double] = [], sawTilt = false, sawRotation = false
         var inputMs: [Double] = []
         var pan = CGPoint.zero, zoom = 1.0, turn = 0.0, order = ""
@@ -267,6 +312,8 @@ private final class TestCanvas {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         private func note(_ event: NSEvent) {
+            // A real mouse or trackpad, not the pen: somebody is at the Mac.
+            guard event.subtype == .tabletPoint else { foreign += 1; return }
             samples += 1
             inputMs.append((ProcessInfo.processInfo.systemUptime - event.timestamp) * 1000)
             if event.type != .leftMouseUp { pressures.append(Double(event.pressure)) }
@@ -281,7 +328,11 @@ private final class TestCanvas {
 
         override func mouseDragged(with event: NSEvent) {
             note(event)
-            let p = convert(event.locationInWindow, from: nil)
+            extend(to: convert(event.locationInWindow, from: nil))
+        }
+
+        func extend(to p: CGPoint) {
+            if strokes.isEmpty { strokes.append([p]) }
             guard let from = strokes.last?.last else { return }
             strokes[strokes.count - 1].append(p)
             setNeedsDisplay(CGRect(x: min(from.x, p.x), y: min(from.y, p.y),

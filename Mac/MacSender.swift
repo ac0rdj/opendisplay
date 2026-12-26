@@ -858,7 +858,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     return VirtualDisplay(name: displayName,
                                           pointsWide: pointsWide, pointsHigh: pointsHigh,
                                           scale: bootstrapCanvas.scale,
-                                          refreshRate: Self.compositingRate(for: info, rateCap: proresCap),
+                                          refreshRate: VideoStreamConfiguration.displayRefreshRate(
+                                              displayMaxFrameRate: info.displayMaxFrameRate,
+                                              receiverCapabilities: info.videoCaps,
+                                              rateCap: proresCap),
                                           colorP3: self.streamIsP3,
                                           descriptorMaxPixelsPerAxis: canvasPlan.descriptorMaxPixelsPerAxis,
                                           sizeInMillimeters: mm,
@@ -3722,10 +3725,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: - Lossless tiles
 
+    /// On unless switched off. `bool(forKey:)` also reads the NO of a launch
+    /// argument, which arrives as text.
+    static func isOnByDefault(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) == nil || UserDefaults.standard.bool(forKey: key)
+    }
+
     /// `-tileLane NO` on the command line turns tiles off, to compare.
     private func updateTileLane(for info: PhoneInfo) {
         let wanted = info.features?.contains(TileStream.helloFeature) == true
-            && UserDefaults.standard.object(forKey: "tileLane") as? Bool ?? true
+            && Self.isOnByDefault("tileLane")
         guard wanted != (tileLane != nil) else { return }
         cancelTileRefinement()
         tilesHeld = false
@@ -3745,18 +3754,6 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private var videoInFlight: Bool { (activeProRes?.inFlight ?? encoder?.inFlight ?? 0) > 0 }
-
-    /// A receiver that draws tiles gets a 120 Hz desktop even when its own
-    /// panel runs at 60: an app's ink then waits half as long for WindowServer
-    /// to draw it, and the iPad shows the newest picture at each refresh. Video
-    /// frames keep the receiver's rate.
-    static func compositingRate(for info: PhoneInfo, rateCap: Int?) -> Int {
-        let rate = VideoStreamConfiguration.displayRefreshRate(
-            displayMaxFrameRate: info.displayMaxFrameRate, receiverCapabilities: info.videoCaps, rateCap: rateCap)
-        guard rateCap == nil, info.features?.contains(TileStream.helloFeature) == true,
-              UserDefaults.standard.object(forKey: "fastDesktop") as? Bool ?? true else { return rate }
-        return max(rate, VideoStreamConfiguration.maximumFramesPerSecond)
-    }
 
     /// Whether tiles took care of this capture; if not, it goes to the encoder.
     private func offerToTileLane(_ pixelBuffer: CVPixelBuffer) -> Bool {

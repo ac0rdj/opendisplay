@@ -43,10 +43,18 @@ final class MetalVideoRenderer {
     // Drawing thread only.
     private var shown: (buffer: CVPixelBuffer, p3: Bool)?
     private let canvas: TileCanvas
+    private var loggedNoTexture = false
     /// Measurement knobs (launch arguments, tools/hz120/present-timing):
     /// `-metal8bit YES` draws into an 8-bit sRGB layer instead of the
     /// extended-range one P3 needs; `-metalDrawables 2` shrinks the queue.
-    private let eightBit = UserDefaults.standard.bool(forKey: "metal8bit")
+    private static var eightBit: Bool {
+        #if targetEnvironment(simulator)
+        true   // The simulator cannot draw into bgr10_xr.
+        #else
+        UserDefaults.standard.bool(forKey: "metal8bit")
+        #endif
+    }
+    private let eightBit = MetalVideoRenderer.eightBit
     private let drawables = UserDefaults.standard.integer(forKey: "metalDrawables")
     private var pixelFormat: MTLPixelFormat { eightBit ? .bgra8Unorm : .bgr10_xr }
     private let timing = PresentTiming()
@@ -154,8 +162,7 @@ final class MetalVideoRenderer {
         // bgr10_xr, extended-range sRGB: iOS clamped an 8-bit drawable and a
         // float one to the sRGB gamut whatever colour space they were tagged
         // with (measured, tools/hz120/colour); this format carries wide colour.
-        desc.colorAttachments[0].pixelFormat =
-            UserDefaults.standard.bool(forKey: "metal8bit") ? .bgra8Unorm : .bgr10_xr
+        desc.colorAttachments[0].pixelFormat = Self.eightBit ? .bgra8Unorm : .bgr10_xr
         do { pipeline = try device.makeRenderPipelineState(descriptor: desc) }
         catch { Log.info("Metal pipeline failed: \(error)"); return nil }
 
@@ -373,7 +380,10 @@ final class MetalVideoRenderer {
             nil, cache, pixelBuffer, nil, .rg8Unorm, w / 2, h / 2, 1, &cvCbCr)
         guard let cvY, let cvCbCr,
               let texY = CVMetalTextureGetTexture(cvY),
-              let texCbCr = CVMetalTextureGetTexture(cvCbCr) else { return }
+              let texCbCr = CVMetalTextureGetTexture(cvCbCr) else {
+            if !loggedNoTexture { loggedNoTexture = true; Log.info("metal: no texture for the decoded frame") }
+            return
+        }
 
         guard let drawable = linkDrawable ?? metalLayer.nextDrawable(),
               let cmd = commandQueue.makeCommandBuffer() else { putBack(work); return }

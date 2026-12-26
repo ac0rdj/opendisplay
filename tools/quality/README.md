@@ -38,7 +38,7 @@ These live in Debug builds only.
   - `quality` (`best`/`balanced`/`fast`)
   - `failHEVCEncoder` and `failHEVCSession` (exercise the H.264 fallbacks)
   - `canvasAtStreamSize NO` (the old panel-sized canvas)
-- **iOS receiver:** `-forceHEVCOffer YES` (HEVC in the simulator).
+- **iOS receiver:** the simulator always offers HEVC (software decode).
 
 ## Example
 

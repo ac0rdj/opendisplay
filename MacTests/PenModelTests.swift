@@ -72,7 +72,7 @@ final class PenModelTests: XCTestCase {
         XCTAssertEqual(g.update(0.05), .waiting)
         XCTAssertFalse(g.close())
         XCTAssertEqual(g.update(0.12), .began)
-        XCTAssertEqual(g.update(0.15), .changed(0.15 - 0.12))
+        XCTAssertEqual(g.update(0.15), .changed(0.15 - 0.1))   // only the threshold is lost
         XCTAssertTrue(g.close())
         XCTAssertEqual(g.update(-0.05), .waiting)
     }
@@ -84,5 +84,20 @@ final class PenModelTests: XCTestCase {
         XCTAssertEqual(h.flags, [.maskShift, .maskAlternate])   // Space is no modifier
         XCTAssertTrue(h.release(.shift)); XCTAssertFalse(h.release(.shift))
         for a in HostAction.allCases where a != .rightClick { XCTAssertNotNil(HostActionKeys.stroke(for: a), "\(a)") }
+    }
+
+    func testAFlippedPanIsSentTheOtherWay() {
+        var axis = ScrollDirectionGuard.Axis()
+        axis.observe(posted: 1, arrived: -8)       // a utility reversed it
+        XCTAssertEqual(axis.corrected(5), -5)
+        axis.observe(posted: -1, arrived: 5)       // still reversing the corrected one
+        XCTAssertEqual(axis.corrected(5), -5)
+        axis.observe(posted: -1, arrived: -5)      // the utility was quit
+        XCTAssertEqual(axis.corrected(5), 5)
+        for (dx, dy) in [(3, -4), (0, 9), (-1, 0)] as [(Int32, Int32)] {
+            let sent = ScrollDirectionGuard.posted(in: ScrollDirectionGuard.tag(dx: dx, dy: dy))
+            XCTAssertEqual(sent?.dx, Int64(dx.signum())); XCTAssertEqual(sent?.dy, Int64(dy.signum()))
+        }
+        XCTAssertNil(ScrollDirectionGuard.posted(in: 0))
     }
 }

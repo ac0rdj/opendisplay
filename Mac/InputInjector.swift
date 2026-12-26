@@ -70,6 +70,7 @@ final class InputInjector {
         scrollSmoother = ScrollSmoother(timeConstant: Self.scrollSmoothing(steadyLink: steadyLink))
         self.displayID = displayID
         self.pointerHandoff = pointerHandoff
+        ScrollDirectionGuard.shared.start()
     }
 
     deinit {
@@ -214,8 +215,10 @@ final class InputInjector {
     /// `phase` is the wire's optional `scroll.phase`; with it the events carry
     /// trackpad scroll and momentum phases (see ScrollPhaser).
     func handleScroll(dx: Double, dy: Double, phase: String? = nil) {
-        let bounds = CGDisplayBounds(displayID)
-        let scale = bounds.width > 0 ? Double(CGDisplayPixelsWide(displayID)) / bounds.width : 2
+        // CGDisplayPixelsWide answers in points for a HiDPI mode; only the
+        // mode knows the real pixels. Off by two, the canvas outran the fingers.
+        let mode = CGDisplayCopyDisplayMode(displayID)
+        let scale = mode.map { $0.width > 0 ? Double($0.pixelWidth) / Double($0.width) : 2 } ?? 2
         guard let phase else {
             guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
                                       wheelCount: 2,
@@ -388,8 +391,10 @@ final class InputInjector {
     }
 
     private func postScroll(_ e: ScrollPhaser.Event) {
+        let (dx, dy) = ScrollDirectionGuard.shared.corrected(dx: e.dx, dy: e.dy)
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
-                                  wheelCount: 2, wheel1: e.dy, wheel2: e.dx, wheel3: 0) else { return }
+                                  wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+        event.setIntegerValueField(.eventSourceUserData, value: ScrollDirectionGuard.tag(dx: dx, dy: dy))
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(e.scrollPhase))
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(e.momentumPhase))
