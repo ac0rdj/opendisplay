@@ -24,7 +24,7 @@ final class PenModelTests: XCTestCase {
         let (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
         let ink = try XCTUnwrap(g.ink(at: now, tip: CGPoint(x: tip + 6, y: 50)))
         XCTAssertEqual(ink.colour, red)
-        XCTAssertEqual(ink.width, 7, accuracy: 1.5)
+        for w in ink.widths { XCTAssertEqual(w, 7, accuracy: 1.5) }
         XCTAssertEqual(ink.points.last?.x, tip + 6)
         // Reaches back under ink that is already there, so no gap shows.
         XCTAssertLessThan(Double(ink.points[0].x), tip - 0.04 / 0.004 * 4)
@@ -52,6 +52,34 @@ final class PenModelTests: XCTestCase {
         g.end()
         XCTAssertNotNil(g.ink(at: now + 0.02, tip: nil))
         XCTAssertNil(g.ink(at: now + 0.3, tip: nil))
+    }
+
+    func testDrawsNothingForAGrainyBrush() {
+        let (g, now, tip) = draw(delay: 0.04, ink: { $0 % 3 == 0 ? self.paper : self.red })
+        XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
+    }
+
+    func testAGuessDoesNotShootPastATurn() throws {
+        var g = GhostInk(), inkTo = -1000
+        let read: GhostInk.Reader = { [paper, red] x, y in x >= 100 && x <= inkTo && abs(y - 50) <= 3 ? red : paper }
+        for i in 0..<60 {
+            // Right, then slowing to a stop as before a turn.
+            let x = i < 50 ? 100 + i * 4 : 300 + (i - 50) / 2
+            let p = CGPoint(x: x, y: 50), now = Double(i) * 0.004
+            if i == 0 { g.begin(at: p, time: now, read: read) } else { g.add(p, time: now, read: read) }
+            inkTo = min(100 + (i - 10) * 4, x)
+            g.pictureChanged(at: now, read: read)
+        }
+        let ink = try XCTUnwrap(g.ink(at: 59 * 0.004, tip: CGPoint(x: 340, y: 50)))
+        XCTAssertLessThan(try XCTUnwrap(ink.points.last).x, 310)
+    }
+
+    func testWidthFollowsPressure() throws {
+        var w = BrushWidth()
+        XCTAssertNil(w.width(at: 0.5))
+        for i in 0...20 { let p = 0.2 + Double(i) * 0.02; w.add(2 + 20 * p, pressure: p) }
+        XCTAssertEqual(try XCTUnwrap(w.width(at: 0.4)), 10, accuracy: 0.1)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(w.width(at: 0)), 1)
     }
 
     func testPressureCurve() {

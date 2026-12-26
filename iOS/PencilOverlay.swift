@@ -7,11 +7,9 @@ import UIKit
 final class PencilOverlay {
     private let layer: CAShapeLayer = {
         let layer = CAShapeLayer()
-        layer.fillColor = nil
-        layer.lineCap = .round
-        layer.lineJoin = .round
+        layer.strokeColor = nil
         layer.zPosition = 5   // above the picture, below the pointer
-        layer.actions = ["path": NSNull(), "strokeColor": NSNull(), "lineWidth": NSNull(),
+        layer.actions = ["path": NSNull(), "fillColor": NSNull(),
                          "hidden": NSNull(), "position": NSNull(), "bounds": NSNull()]
         return layer
     }()
@@ -73,15 +71,15 @@ final class PencilOverlay {
     // MARK: Pen (main thread)
 
     /// A real sample, normalized to the picture.
-    func pen(_ phase: String, x: Double, y: Double, time: TimeInterval) {
+    func pen(_ phase: String, x: Double, y: Double, pressure: Double, time: TimeInterval) {
         setActive()
         lock.lock(); defer { lock.unlock() }
         guard let size = picture.size, PencilSettings.isOn(PencilSettings.instantInkKey) else { return }
         let point = CGPoint(x: x * Double(size.width - 1), y: y * Double(size.height - 1))
         picture.read { read in
             switch phase {
-            case "down": ghost.begin(at: point, time: time, read: read)
-            case "move": ghost.add(point, time: time, read: read)
+            case "down": ghost.begin(at: point, time: time, pressure: pressure, read: read)
+            case "move": ghost.add(point, time: time, pressure: pressure, read: read)
             default: ghost.end()
             }
         }
@@ -134,20 +132,43 @@ final class PencilOverlay {
         defer { CATransaction.commit() }
         if let ink, let size, let rect = videoRect() {
             let scale = rect.width / CGFloat(size.width)
-            let path = CGMutablePath()
-            path.addLines(between: ink.points.map {
-                CGPoint(x: rect.minX + ($0.x + 0.5) * scale, y: rect.minY + ($0.y + 0.5) * scale)
-            })
             let c = ink.colour.rgb
             let space = CGColorSpace(name: isP3() ? CGColorSpace.displayP3 : CGColorSpace.sRGB)!
-            layer.path = path
-            layer.lineWidth = ink.width * scale
-            layer.strokeColor = CGColor(colorSpace: space, components: [c.r, c.g, c.b, 1])
+            layer.path = Self.outline(ink) {
+                CGPoint(x: rect.minX + ($0.x + 0.5) * scale, y: rect.minY + ($0.y + 0.5) * scale)
+            } radius: { $0 / 2 * scale }
+            layer.fillColor = CGColor(colorSpace: space, components: [c.r, c.g, c.b, 1])
             layer.isHidden = false
         } else {
             layer.isHidden = true
         }
         if !penDown, now > activeUntil { setLinkRunning(false) }
+    }
+
+    /// A line that swells and thins: a disc at every point and the strip
+    /// between each two. All wind the same way, so overlaps stay filled.
+    private static func outline(_ ink: GhostInk.Ink, at place: (CGPoint) -> CGPoint,
+                                radius: (Double) -> CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        var last: (at: CGPoint, r: CGFloat)?
+        for (point, width) in zip(ink.points, ink.widths) {
+            let p = place(point), r = radius(width)
+            path.addArc(center: p, radius: r, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
+            path.closeSubpath()
+            if let a = last {
+                let dx = p.x - a.at.x, dy = p.y - a.at.y, length = hypot(dx, dy)
+                if length > 0.01 {
+                    let nx = -dy / length, ny = dx / length
+                    path.addLines(between: [CGPoint(x: a.at.x + nx * a.r, y: a.at.y + ny * a.r),
+                                            CGPoint(x: p.x + nx * r, y: p.y + ny * r),
+                                            CGPoint(x: p.x - nx * r, y: p.y - ny * r),
+                                            CGPoint(x: a.at.x - nx * a.r, y: a.at.y - ny * a.r)])
+                    path.closeSubpath()
+                }
+            }
+            last = (p, r)
+        }
+        return path
     }
 
     private final class Tick: NSObject {

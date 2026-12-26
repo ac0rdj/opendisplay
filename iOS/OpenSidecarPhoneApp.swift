@@ -891,7 +891,7 @@ struct VideoLayerView: UIViewRepresentable {
                                  altitude: altitude, rotation: roll, tool: tool,
                                  touchTime: touchTime, predicted: predicted,
                                  strokePredicts: strokePredicts)
-            view?.penMoved(phase: phase, x: x, y: y, time: touchTime, predicted: predicted)
+            view?.penMoved(phase: phase, x: x, y: y, pressure: pressure, time: touchTime, predicted: predicted)
         }
         view.inputEngine.onLocalPrediction = { [weak view] x, y in view?.pencilOverlay?.predicted(x: x, y: y) }
         view.inputEngine.onStrokeCancelled = { [weak view] in view?.pencilOverlay?.cancel() }
@@ -1016,9 +1016,9 @@ struct VideoLayerView: UIViewRepresentable {
 
         /// The pen is where the pointer is: draw the pointer there at once
         /// instead of waiting for the computer to send its position back.
-        func penMoved(phase: String, x: Double, y: Double, time: TimeInterval, predicted: Bool) {
+        func penMoved(phase: String, x: Double, y: Double, pressure: Double, time: TimeInterval, predicted: Bool) {
             guard !predicted else { return }
-            if phase != "hover" { pencilOverlay?.pen(phase, x: x, y: y, time: time) }
+            if phase != "hover" { pencilOverlay?.pen(phase, x: x, y: y, pressure: pressure, time: time) }
             placeCursor(x: x, y: y, visible: true)
             lastPenTime = CACurrentMediaTime()
         }
