@@ -1018,7 +1018,10 @@ struct VideoLayerView: UIViewRepresentable {
         /// instead of waiting for the computer to send its position back.
         func penMoved(phase: String, x: Double, y: Double, pressure: Double, time: TimeInterval, predicted: Bool) {
             guard !predicted else { return }
-            if phase != "hover" { pencilOverlay?.pen(phase, x: x, y: y, pressure: pressure, time: time) }
+            if phase != "hover" {
+                pencilOverlay?.pen(phase, x: x, y: y, pressure: pressure, time: time,
+                                   inks: receiver?.allowsInstantInk != false)
+            }
             placeCursor(x: x, y: y, visible: true)
             lastPenTime = CACurrentMediaTime()
         }
@@ -1037,6 +1040,7 @@ struct VideoLayerView: UIViewRepresentable {
             if !wanted, !subviews.contains(where: { $0 is KeyStripView }) { return }
             if !wanted { keyStrip.releaseAll() }
             keyStrip.isHidden = !wanted
+            if let actions = receiver?.stripActions { keyStrip.show(actions) }
             keyStrip.place(in: bounds, insets: safeAreaInsets)
         }
 
@@ -1292,7 +1296,7 @@ struct VideoLayerView: UIViewRepresentable {
                 lastPan = t
                 if pinchGate.isOpen || rotateGate.isOpen { pointAtFingers(recognizer) }
                 if scrollPhased {
-                    receiver?.sendScroll(dx: dx, dy: dy, phase: scrollStarted ? "changed" : "began")
+                    receiver?.sendScroll(dx: dx, dy: dy, phase: scrollStarted ? "changed" : "began", fingers: 2)
                     scrollStarted = true
                 } else {
                     receiver?.sendScroll(dx: dx, dy: dy)
@@ -1687,7 +1691,7 @@ struct VideoLayerView: UIViewRepresentable {
             guard dx != 0 || dy != 0 else { return }
             // Natural direction: content follows the finger.
             receiver?.sendScroll(dx: dx / scale, dy: dy / scale,
-                                 phase: fingerScrollStarted ? "changed" : "began")
+                                 phase: fingerScrollStarted ? "changed" : "began", fingers: 1)
             fingerScrollStarted = true
         }
 

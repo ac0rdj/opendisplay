@@ -42,6 +42,10 @@ enum HostActionKeys {
         }
     }
 
+    static func modifiers(in flags: CGEventFlags) -> [Stroke] {
+        [.control, .option, .shift, .command].compactMap(stroke(for:)).filter { flags.contains($0.flags) }
+    }
+
     /// The modifiers that belong on a pen event, wherever they are held.
     static let penModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
 }

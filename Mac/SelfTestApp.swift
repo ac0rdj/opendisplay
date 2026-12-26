@@ -19,6 +19,7 @@ extension SelfTest {
         shot("1-start")
 
         func pause(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        if UserDefaults.standard.bool(forKey: "selftestSculpt") { return await sculpt() }
         _ = lock.withLock { ghost.takeInkDelays() }
         ghostShown = 0; ghostAsked = 0; tileUpdates = 0; videoFrames = 0
         startRecording()
@@ -56,7 +57,7 @@ extension SelfTest {
 
         lock.withLock { frameAges = [] }
         receiver.sendTouch(phase: "moved", x: 0.54, y: 0.5)
-        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 1.5 : 0, dy: $0 == .changed ? 1 : 0, phase: $0.rawValue) }
+        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 1.5 : 0, dy: $0 == .changed ? 1 : 0, phase: $0.rawValue, fingers: 2) }
         shot("5-pan")
         await gesture(steps: 60) { receiver.sendMagnify(phase: $0.rawValue, magnification: $0 == .changed ? 0.01 : 0) }
         shot("6-zoom")
@@ -64,12 +65,40 @@ extension SelfTest {
         shot("7-turn")
         await gesture(steps: 60) {
             let on = $0 == .changed
-            receiver.sendScroll(dx: on ? -1.5 : 0, dy: on ? -1 : 0, phase: $0.rawValue)
+            receiver.sendScroll(dx: on ? -1.5 : 0, dy: on ? -1 : 0, phase: $0.rawValue, fingers: 2)
             receiver.sendMagnify(phase: $0.rawValue, magnification: on ? -0.01 : 0)
             receiver.sendRotate(phase: $0.rawValue, rotation: on ? -0.5 : 0)
         }
         shot("8-together")
+        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 3 : 0, dy: 0, phase: $0.rawValue, fingers: 1) }
+        shot("9-one-finger")
+        say("key strip: " + receiver.stripActions.map(\.rawValue).joined(separator: " ")
+            + (receiver.allowsInstantInk ? "" : ", no instant ink"))
         say("video frames while navigating: \(lock.withLock { frameAges.count })")
+    }
+
+    /// `-selftestSculpt YES`: what a 3D app does with pressure and held keys.
+    /// Pauses let a script inside the app note the mesh after every step.
+    private func sculpt() async {
+        func step(_ name: String, holding key: HostAction? = nil, tool: PencilTool = .pen, y: Double, pressure: Double) async {
+            say(String(format: "%.2f ", Date().timeIntervalSince1970) + name)
+            if let key { receiver.sendAction(key, phase: .down); try? await Task.sleep(for: .milliseconds(60)) }
+            await line(tool: tool) { t in (0.42 + t * 0.14, y, pressure) }
+            if let key { receiver.sendAction(key, phase: .up) }
+            try? await Task.sleep(for: .milliseconds(1400))
+            shot("sculpt-" + name)
+        }
+        await step("light", y: 0.36, pressure: 0.2)
+        await step("hard", y: 0.46, pressure: 1)
+        await step("carve", holding: .control, y: 0.56, pressure: 1)
+        await step("smooth", holding: .shift, y: 0.46, pressure: 1)
+        await step("eraser", tool: .eraser, y: 0.66, pressure: 1)
+        for action in [HostAction.undo, .redo, .zoomFit, .brushLarger] {
+            say(String(format: "%.2f ", Date().timeIntervalSince1970) + action.rawValue)
+            receiver.sendAction(action, phase: .tap)
+            try? await Task.sleep(for: .milliseconds(1400))
+        }
+        shot("sculpt-end")
     }
 
     private enum Step: String { case began, changed, ended }

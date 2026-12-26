@@ -152,6 +152,18 @@ final class PenModelTests: XCTestCase {
         for a in HostAction.allCases where a != .rightClick { XCTAssertNotNil(HostActionKeys.stroke(for: a), "\(a)") }
     }
 
+    func testBlenderGetsItsOwnGesturesAndKeys() {
+        let blender = AppProfile.of("org.blenderfoundation.blender")
+        XCTAssertTrue(blender.panHoldsShift); XCTAssertTrue(blender.ignoresTurn)
+        XCTAssertNil(blender.stroke(for: .pan))   // Space would play the timeline
+        XCTAssertEqual(blender.stroke(for: .undo), HostActionKeys.stroke(for: .undo))
+        XCTAssertEqual(HostActionKeys.modifiers(in: [.maskCommand, .maskShift]).map(\.key), [56, 55])
+        for a in blender.strip ?? [] { XCTAssertNotNil(blender.stroke(for: a), "\(a)") }
+        let other = AppProfile.of("jp.co.celsys.CLIPSTUDIOPAINT")
+        XCTAssertFalse(other.panHoldsShift); XCTAssertNil(other.strip)
+        XCTAssertEqual(other.stroke(for: .pan), HostActionKeys.stroke(for: .pan))
+    }
+
     func testAFlippedPanIsSentTheOtherWay() {
         var axis = ScrollDirectionGuard.Axis()
         axis.observe(posted: 1, arrived: -8)       // a utility reversed it
