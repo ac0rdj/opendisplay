@@ -16,6 +16,12 @@ extension SelfTest {
         app.activate()
         defer { setFrame(home, of: window); front?.activate() }
         try? await Task.sleep(for: .seconds(3))
+        // `-selftestPort` too: the app on a simulated iPad, for somebody to touch.
+        if receiver == nil {
+            say("ready: 60 s of touches from the receiver")
+            try? await Task.sleep(for: .seconds(60))
+            return
+        }
         shot("1-start")
 
         func pause(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }

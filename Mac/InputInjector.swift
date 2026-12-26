@@ -225,6 +225,18 @@ final class InputInjector {
 
         pointerHandoff?.touchMovesPointer(to: point, from: currentCursor(), holding: isDown)
         postMouse(type, at: point, button: mouseButton, clickState: clickState)
+        gestureQueue.async { [self] in fingers = (point, now) }
+    }
+
+    /// Where the fingers last put the pointer, and when. `gestureQueue` only.
+    private var fingers = (at: CGPoint.zero, time: -TimeInterval.infinity)
+
+    /// macOS gives a whole scroll to the window under the pointer when it
+    /// starts. A scroll posted right behind the move still finds the pointer
+    /// at its old place, and then every bit of that gesture went to the wrong
+    /// window. So it says itself where it happens, until the move has landed.
+    private func placeAtFingers(_ event: CGEvent) {
+        if ProcessInfo.processInfo.systemUptime - fingers.time < 0.1 { event.location = fingers.at }
     }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int) {
@@ -376,6 +388,7 @@ final class InputInjector {
         event.setIntegerValueField(Self.fieldGestureKind, value: Self.gestureKindZoom)
         event.setIntegerValueField(Self.fieldGesturePhase, value: bits)
         event.setDoubleValueField(Self.fieldGestureMagnification, value: magnification)
+        placeAtFingers(event)
         event.post(tap: .cghidEventTap)
     }
 
@@ -416,10 +429,14 @@ final class InputInjector {
         event.setIntegerValueField(Self.fieldGestureKind, value: Self.gestureKindRotation)
         event.setIntegerValueField(Self.fieldGesturePhase, value: bits)
         event.setDoubleValueField(Self.fieldGestureRotation, value: rotation)
+        placeAtFingers(event)
         event.post(tap: .cghidEventTap)
     }
 
     private func postScroll(_ e: ScrollPhaser.Event) {
+        // Blender drops coasting once a key is pressed, so its Shift would only
+        // be left to turn the next pen stroke into another brush.
+        if scrollHoldsShift, e.momentumPhase != 0 { return }
         let (dx, dy) = ScrollDirectionGuard.shared.corrected(dx: e.dx, dy: e.dy)
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
                                   wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
@@ -429,6 +446,7 @@ final class InputInjector {
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(e.momentumPhase))
         // Pressed for this event only: held for the whole gesture, a pinch or a
         // pen stroke in the middle of it would get Shift too.
+        placeAtFingers(event)
         lock.lock(); defer { lock.unlock() }
         let shift = scrollHoldsShift && (dx != 0 || dy != 0) && !modifiersNow.contains(.maskShift)
         if shift { postKey(.shift, down: true); event.flags.insert(.maskShift) }
