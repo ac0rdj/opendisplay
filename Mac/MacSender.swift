@@ -2465,15 +2465,18 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             // A reconnect on a static screen produces no capture frames, so
             // the receiver would stay black — replay the last frame as IDR.
-            if self.connectionReady, self.needsKeyframe,
-               Date().timeIntervalSince(self.lastCaptureAt) > 1,
-                let pixelBuffer = self.lastPixelBuffer {
-                Log.info("static screen after reconnect to \(self.endpointName) — replaying last frame as keyframe")
-                self.encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()),
-                            generation: self.captureGenerationNow)
-            }
+            self.replayStillScreen(quietFor: 1)
             self.scheduleWatchdog()
         }
+    }
+
+    /// Send the last capture as a keyframe if one is owed and the screen has
+    /// been still for `quiet` seconds, so no capture is about to carry it.
+    private func replayStillScreen(quietFor quiet: TimeInterval) {
+        guard connectionReady, needsKeyframe, Date().timeIntervalSince(lastCaptureAt) > quiet,
+              let pixelBuffer = lastPixelBuffer else { return }
+        Log.info("static screen on \(endpointName) — replaying last frame as keyframe")
+        encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()), generation: captureGenerationNow)
     }
 
     // MARK: - Touch passthrough regions (Mac -> receiver)
@@ -2961,6 +2964,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // periodic keyframes are off) — force an IDR on the next frame.
             Log.info("phone requested keyframe")
             needsKeyframe = true
+            // A still screen has no next frame to wait for.
+            queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.replayStillScreen(quietFor: 0.05)
+            }
         case WireMessage.sleeping:
             // The device locked and is about to close on us. Hand the
             // session to the controller right away: it tears the virtual

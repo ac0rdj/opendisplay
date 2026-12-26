@@ -302,7 +302,13 @@ final class StreamReceiver: ObservableObject {
     // explicitly and hand BGRA buffers out; called on the receiver queue.
     var onDecodedFrame: ((_ pixelBuffer: CVPixelBuffer, _ captureMs: Double?) -> Void)? {
         // A new renderer has no picture yet, whatever was decoded before it.
-        didSet { queue.async { self.hasPicture = false } }
+        didSet {
+            queue.async {
+                self.hasPicture = false
+                self.lastKeyframeRequest = .distantPast
+                self.askUntilPicture()
+            }
+        }
     }
     /// The renderer shows the stream's current picture, so tiles can go on
     /// top. On `queue`. Without this a keyframe that failed to decode would
@@ -2152,6 +2158,21 @@ final class StreamReceiver: ObservableObject {
                 Log.info("decode call error: \(status) (\(decodeErrorCount) total)")
             }
             requestKeyframeIfNeeded()
+        }
+    }
+
+    /// A renderer that starts after the first picture arrived has nothing to
+    /// show, and a still screen sends nothing that would make it ask. The first
+    /// launch on a device stayed black this way until something moved.
+    private var askingForPicture = false
+    private func askUntilPicture() {
+        guard !askingForPicture, !hasPicture, !renderingPaused, onDecodedFrame != nil,
+              formatDesc != nil, connection?.state == .ready else { return }
+        askingForPicture = true
+        requestKeyframeIfNeeded()
+        queue.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+            self?.askingForPicture = false
+            self?.askUntilPicture()
         }
     }
 
