@@ -196,6 +196,12 @@ pub mod input {
         pub fn scroll(&mut self, _: &Scroll) {
             SCRIPT.input.fetch_add(1, SeqCst);
         }
+        pub fn touches(&mut self, _: &serde_json::Value) {
+            SCRIPT.input.fetch_add(1, SeqCst);
+        }
+        pub fn action(&mut self, _: &serde_json::Value) {
+            SCRIPT.input.fetch_add(1, SeqCst);
+        }
         pub fn pencil(&mut self, _: &Pencil) {
             SCRIPT.input.fetch_add(1, SeqCst);
         }

@@ -807,6 +807,7 @@ fn pen_event(id: u32, act: Act, px: Option<(i32, i32)>, pen: Option<&POINTER_PEN
                     azimuth,
                     altitude,
                     rotation: 0.0,
+                    tool: None,
                     t: None,
                 })),
             ));

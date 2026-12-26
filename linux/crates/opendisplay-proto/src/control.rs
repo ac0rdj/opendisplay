@@ -362,6 +362,9 @@ pub struct Pencil {
     pub altitude: f64,
     #[serde(default)]
     pub rotation: f64,
+    /// `"eraser"` for the pen's other end; absent means the tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t: Option<f64>,
 }
@@ -416,6 +419,9 @@ pub struct Welcome {
     pub pv: u32,
     #[serde(deserialize_with = "lenient_u32")]
     pub min: u32,
+    /// Optional input messages the sender takes (additive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
 }
 
 /// `updateRequired` (§6.2).
@@ -754,9 +760,13 @@ mod tests {
 
     #[test]
     fn serialises_with_type_tag_and_camel_case() {
-        let p = ControlMessage::Welcome(Welcome { pv: 3, min: 1 })
-            .to_payload()
-            .unwrap();
+        let p = ControlMessage::Welcome(Welcome {
+            pv: 3,
+            min: 1,
+            input: vec![],
+        })
+        .to_payload()
+        .unwrap();
         assert_eq!(p, br#"{"type":"welcome","pv":3,"min":1}"#);
         let p = ControlMessage::Kf.to_payload().unwrap();
         assert_eq!(p, br#"{"type":"kf"}"#);
@@ -829,6 +839,7 @@ mod tests {
                 azimuth: 0.1,
                 altitude: 1.5,
                 rotation: 0.0,
+                tool: None,
                 t: Some(3.0),
             }),
             ControlMessage::Proximity(Proximity {

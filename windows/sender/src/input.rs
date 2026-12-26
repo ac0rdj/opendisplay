@@ -12,10 +12,13 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SetCursorPos,
+    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SetCursorPos,
 };
 
+use crate::keys::Keys;
 use crate::monitor::Rect;
+use crate::touch::{self, Fingers};
 
 /// Wheel units per video pixel of finger travel (120 = one notch).
 const WHEEL_PER_PIXEL: f64 = 2.0;
@@ -27,6 +30,10 @@ pub struct Injector {
     pen_down: bool,
     pen_in_range: bool,
     mouse_down: bool,
+    /// Which end the pen shows. It only changes with the pen up.
+    eraser: bool,
+    keys: Keys,
+    fingers: Fingers,
     wheel_acc: (f64, f64),
 }
 
@@ -39,6 +46,9 @@ impl Injector {
             pen_down: false,
             pen_in_range: false,
             mouse_down: false,
+            eraser: false,
+            keys: Keys::default(),
+            fingers: Fingers::default(),
             wheel_acc: (0.0, 0.0),
         }
     }
@@ -126,6 +136,7 @@ impl Injector {
         flags: POINTER_FLAGS,
         pressure: u32,
         tilt: (i32, i32),
+        rotation: u32,
     ) -> bool {
         let Some(dev) = self.pen_device() else {
             return false;
@@ -142,10 +153,18 @@ impl Injector {
                         ptPixelLocation: p,
                         ..Default::default()
                     },
-                    penFlags: 0,
-                    penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    // An eraser hovers inverted and touches as an eraser.
+                    penFlags: match (self.eraser, flags.contains(POINTER_FLAG_INCONTACT)) {
+                        (false, _) => PEN_FLAG_NONE,
+                        (true, false) => PEN_FLAG_INVERTED,
+                        (true, true) => PEN_FLAG_INVERTED | PEN_FLAG_ERASER,
+                    },
+                    penMask: PEN_MASK_PRESSURE
+                        | PEN_MASK_ROTATION
+                        | PEN_MASK_TILT_X
+                        | PEN_MASK_TILT_Y,
                     pressure,
-                    rotation: 0,
+                    rotation,
                     tiltX: tilt.0,
                     tiltY: tilt.1,
                 },
@@ -160,7 +179,33 @@ impl Injector {
         }
     }
 
+    /// Fingers as real touch contacts (`touches`).
+    pub fn touches(&mut self, raw: &serde_json::Value) {
+        let now = touch::points(raw)
+            .into_iter()
+            .map(|(id, (x, y))| (id, self.to_screen(x, y)))
+            .collect();
+        let cancelled = raw.get("phase").and_then(|p| p.as_str()) == Some("cancelled");
+        self.fingers.update(now, cancelled);
+    }
+
+    /// A key or button from the iPad's gestures and key strip (`action`).
+    pub fn action(&mut self, raw: &serde_json::Value) {
+        let text = |key: &str| raw.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        match (text("action"), text("phase")) {
+            ("rightClick", "tap" | "down") => {
+                Self::buttons(MOUSEEVENTF_RIGHTDOWN, 0);
+                Self::buttons(MOUSEEVENTF_RIGHTUP, 0);
+            }
+            (name, phase) => self.keys.action(name, phase),
+        }
+    }
+
     pub fn pencil(&mut self, p: &Pencil) {
+        if !self.pen_down {
+            self.eraser = p.tool.as_deref() == Some("eraser");
+        }
+        let rotation = p.rotation.to_degrees().rem_euclid(360.0) as u32 % 360;
         // Tilt from iOS altitude (pi/2 = perpendicular) and azimuth.
         let lean = (std::f64::consts::FRAC_PI_2 - p.altitude).clamp(0.0, 1.5);
         let tilt = (
@@ -187,7 +232,7 @@ impl Injector {
             _ => (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE, 0), // hover
         };
         self.pen_in_range = true;
-        if !self.inject_pen(p.x, p.y, flags, pressure, tilt) {
+        if !self.inject_pen(p.x, p.y, flags, pressure, tilt, rotation) {
             // No pen support: behave like a finger.
             let phase = match p.phase {
                 PencilPhase::Down => TouchPhase::Began,
@@ -208,19 +253,21 @@ impl Injector {
         if !p.entering && self.pen_in_range {
             self.pen_in_range = false;
             // Leaving hover range: an update without INRANGE.
-            self.inject_pen(p.x, p.y, POINTER_FLAG_UPDATE, 0, (0, 0));
+            self.inject_pen(p.x, p.y, POINTER_FLAG_UPDATE, 0, (0, 0), 0);
         }
     }
 
     /// Release anything held when the session ends.
     pub fn release(&mut self) {
+        self.keys.release();
+        self.fingers.release();
         if self.mouse_down {
             Self::buttons(MOUSEEVENTF_LEFTUP, 0);
             self.mouse_down = false;
         }
         if self.pen_down {
             self.pen_down = false;
-            self.inject_pen(0.5, 0.5, POINTER_FLAG_UP, 0, (0, 0));
+            self.inject_pen(0.5, 0.5, POINTER_FLAG_UP, 0, (0, 0), 0);
         }
     }
 }

@@ -1288,7 +1288,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                             i.pencil(&p);
                         }
                     }
-                    SenderAction::Proximity(_) => {}
+                    SenderAction::Proximity(_) | SenderAction::Extra { .. } => {}
                     SenderAction::Stats(v) => info!("PHONE-STATS {v}"),
                     SenderAction::ReceiverSleeping => info!("receiver sleeping"),
                     SenderAction::ReceiverClosing => return Ok(SessionEnd::ReceiverClosed),

@@ -678,3 +678,39 @@ fn old_receiver_gets_update_required_and_old_sender_is_flagged() {
         required: 3
     }));
 }
+
+/// Fingers and shortcuts reach a sender that asks for them, and only that one.
+#[test]
+fn optional_input_is_announced_then_passed_through() {
+    let touches = br#"{"type":"touches","phase":"began","points":[{"id":1,"x":0.5,"y":0.5}]}"#;
+    for input in [&["touches"][..], &[]] {
+        let mut h = Harness::new(hello());
+        h.tx = SenderSession::new(SenderConfig {
+            input,
+            ..SenderConfig::default()
+        });
+        let (_, greeted, _) = h.connect();
+        let sent: Vec<String> = greeted
+            .iter()
+            .filter_map(|a| match a {
+                SenderAction::Send(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            })
+            .collect();
+        let asked = !input.is_empty();
+        assert_eq!(
+            sent.iter().any(|s| s.contains(r#""input":["touches"]"#)),
+            asked
+        );
+        assert_eq!(sent.iter().any(|s| s.contains("touchRegions")), asked);
+
+        let now = h.tx_now();
+        let actions = h.tx.handle(now, SenderEvent::Bytes(&encode_frame(touches)));
+        assert_eq!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SenderAction::Extra { kind, .. } if kind == "touches")),
+            asked
+        );
+    }
+}

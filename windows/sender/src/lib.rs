@@ -56,6 +56,8 @@ pub mod driver;
 pub mod encoder;
 #[cfg(windows)]
 pub mod input;
+#[cfg(windows)]
+pub mod keys;
 pub mod layout;
 pub mod modes;
 pub mod monitor;
@@ -65,6 +67,8 @@ pub mod redial;
 #[cfg(any(windows, test))]
 pub mod session;
 pub mod size;
+#[cfg(windows)]
+pub mod touch;
 pub mod usbmux;
 #[cfg(windows)]
 pub mod video;

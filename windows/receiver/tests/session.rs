@@ -407,6 +407,7 @@ fn stylus(rx: &Rx, c: &mut Client) -> Vec<Value> {
             azimuth: 0.0,
             altitude: 1.0,
             rotation: 0.0,
+            tool: None,
             t: None,
         })
     };
@@ -1487,6 +1488,7 @@ fn a_cancelled_pen_stroke_ends_without_a_click() {
         azimuth: 0.0,
         altitude: 1.0,
         rotation: 0.0,
+        tool: None,
         t: None,
     });
     let cancel = || {
@@ -1600,6 +1602,7 @@ fn contacts_end_when_their_sender_goes() {
         azimuth: 1.0,
         altitude: 0.5,
         rotation: 0.0,
+        tool: None,
         t: None,
     }));
     for _ in 0..4 {
@@ -1689,6 +1692,7 @@ fn a_stroke_keeps_its_form_when_welcome_arrives_late() {
             azimuth: 0.0,
             altitude: 1.0,
             rotation: 0.0,
+            tool: None,
             t: None,
         })
     };

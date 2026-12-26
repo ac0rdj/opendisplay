@@ -323,6 +323,7 @@ async fn apply(
             SenderAction::Proximity(p) => {
                 debug!("proximity entering={} {:.3},{:.3}", p.entering, p.x, p.y)
             }
+            SenderAction::Extra { kind, .. } => debug!("extra {kind}"),
             SenderAction::Stats(v) => {
                 summary.stats_received += 1;
                 info!("PHONE-STATS {v}");

@@ -22,6 +22,9 @@ pub struct SenderConfig {
     /// Offer the UDP cursor channel when the receiver advertises `cursorPort`.
     /// Must be false on the USB binding (§6.3).
     pub use_cursor_udp: bool,
+    /// Optional input messages this sender takes, for `welcome.input`
+    /// (§6.2). They arrive as [`SenderAction::Extra`].
+    pub input: &'static [&'static str],
     /// Give up on UDP if no `cursorAck` arrives within this (§6.3: "a few seconds").
     pub cursor_ack_timeout: Duration,
 }
@@ -35,6 +38,7 @@ impl Default for SenderConfig {
             liveness_timeout: LIVENESS_TIMEOUT,
             use_cursor_udp: true,
             cursor_ack_timeout: Duration::from_secs(3),
+            input: &[],
         }
     }
 }
@@ -63,6 +67,11 @@ pub enum SenderAction {
     Scroll(Scroll),
     Pencil(Pencil),
     Proximity(Proximity),
+    /// A message whose type is in [`SenderConfig::input`], unparsed.
+    Extra {
+        kind: String,
+        raw: serde_json::Value,
+    },
     Stats(serde_json::Value),
     /// Receiver locked; it will come back (§6.1).
     ReceiverSleeping,
@@ -308,7 +317,15 @@ impl SenderSession {
                 out.push(self.control(&ControlMessage::Welcome(Welcome {
                     pv: version::PV,
                     min: self.cfg.min_receiver_pv,
+                    input: self.cfg.input.iter().map(|s| s.to_string()).collect(),
                 })));
+                // Every finger is a real touch here, so the whole display
+                // passes them through.
+                if self.cfg.input.contains(&"touches") {
+                    out.push(SenderAction::Send(encode_frame(
+                        br#"{"type":"touchRegions","include":[[0,0,1,1]],"exclude":[]}"#,
+                    )));
+                }
                 if self.receiver_pv < self.cfg.min_receiver_pv {
                     let u = self
                         .cfg
@@ -346,6 +363,9 @@ impl SenderSession {
             ControlMessage::Sleeping => out.push(SenderAction::ReceiverSleeping),
             ControlMessage::Closing => out.push(SenderAction::ReceiverClosing),
             ControlMessage::CursorAck => self.udp_acked = true,
+            ControlMessage::Unknown { kind, raw } if self.cfg.input.contains(&kind.as_str()) => {
+                out.push(SenderAction::Extra { kind, raw });
+            }
             ControlMessage::Unknown { kind, .. } => {
                 self.counters.control_ignored += 1;
                 self.warn_once(format!("unknown control type `{kind}`"), out);

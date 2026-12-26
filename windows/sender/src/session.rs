@@ -1096,6 +1096,8 @@ fn connection(
         _ => None,
     };
     let mut session = SenderSession::new(SenderConfig {
+        // `button` and `scrollPhase` stay out: this sender ignores both.
+        input: &["eraser", "touches", "action"],
         use_cursor_udp: udp.is_some(),
         ..Default::default()
     });
@@ -1206,7 +1208,8 @@ fn connection(
                 input @ (SenderAction::Touch(_)
                 | SenderAction::Scroll(_)
                 | SenderAction::Pencil(_)
-                | SenderAction::Proximity(_)) => {
+                | SenderAction::Proximity(_)
+                | SenderAction::Extra { .. }) => {
                     let live =
                         pipeline.is_some() && shown && !screen_locked.load(Ordering::Relaxed);
                     if let Some(i) = injector.as_mut().filter(|_| live) {
@@ -1215,6 +1218,10 @@ fn connection(
                             SenderAction::Scroll(s) => i.scroll(&s),
                             SenderAction::Pencil(p) => i.pencil(&p),
                             SenderAction::Proximity(p) => i.proximity(&p),
+                            SenderAction::Extra { kind, raw } if kind == "touches" => {
+                                i.touches(&raw)
+                            }
+                            SenderAction::Extra { kind, raw } if kind == "action" => i.action(&raw),
                             _ => {}
                         }
                     }
