@@ -15,19 +15,20 @@ import Network
 final class SelfTest {
     private static let port: UInt16 = 19200
     private static let picture = CGSize(width: 2360, height: 1640)   // iPad Air 5
-    private var receiver: StreamReceiver!
-    private var sender: MacSender!
+    var receiver: StreamReceiver!
+    var sender: MacSender!
     private var canvas: TestCanvas?
     private var failures: [String] = []
 
-    private let lock = NSLock()
-    private nonisolated(unsafe) var remote = RemotePicture()
-    private nonisolated(unsafe) var ghost = GhostInk()
-    private nonisolated(unsafe) var delays: [Double] = []
-    private nonisolated(unsafe) var tileUpdates = 0
-    private nonisolated(unsafe) var frameAges: [Double] = []
-    private nonisolated(unsafe) var videoFrames = 0
-    private nonisolated(unsafe) var ghostShown = 0, ghostAsked = 0
+    let lock = NSLock()
+    nonisolated(unsafe) var remote = RemotePicture()
+    nonisolated(unsafe) var ghost = GhostInk()
+    nonisolated(unsafe) var delays: [Double] = []
+    nonisolated(unsafe) var tileUpdates = 0
+    nonisolated(unsafe) var frameAges: [Double] = []
+    nonisolated(unsafe) var videoFrames = 0
+    nonisolated(unsafe) var recording: FileHandle?
+    nonisolated(unsafe) var ghostShown = 0, ghostAsked = 0
 
     static func run() -> Never {
         let app = NSApplication.shared
@@ -41,8 +42,8 @@ final class SelfTest {
         exit(1)
     }
 
-    private func say(_ s: String) { print(s); fflush(stdout) }
-    private func check(_ ok: Bool, _ what: String) {
+    func say(_ s: String) { print(s); fflush(stdout) }
+    func check(_ ok: Bool, _ what: String) {
         say("\(ok ? "ok  " : "FAIL") \(what)")
         if !ok { failures.append(what) }
     }
@@ -81,6 +82,11 @@ final class SelfTest {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == sender.virtualDisplayID
         }) else { check(false, "virtual screen"); return 1 }
         say("display \(Int(screen.frame.width))x\(Int(screen.frame.height)) pt at \(screen.maximumFramesPerSecond) Hz")
+        if let app = UserDefaults.standard.string(forKey: "selftestApp") {
+            await drawInApp(app, on: screen)
+            say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
+            return failures.isEmpty ? 0 : 1
+        }
         let canvas = TestCanvas(on: screen)
         self.canvas = canvas
         // Let the canvas appear and the picture settle and sharpen.
@@ -109,7 +115,7 @@ final class SelfTest {
         return failures.isEmpty ? 0 : 1
     }
 
-    private func wait(_ seconds: Double, _ ready: () -> Bool) async -> Bool {
+    func wait(_ seconds: Double, _ ready: () -> Bool) async -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if ready() { return true }
@@ -133,6 +139,7 @@ final class SelfTest {
             self?.videoFrames += 1
         }
         r.onTiles = { [weak self] update in
+            self?.record(update)
             self?.changed { $0.apply(update) }
             if !update.refinement { self?.tileUpdates += 1 }
         }
@@ -169,14 +176,15 @@ final class SelfTest {
         }
     }
 
-    private func sample(_ phase: String, x: Double, y: Double, pressure: Double = 0.6) {
+    func sample(_ phase: String, x: Double, y: Double, pressure: Double = 0.6, tool: PencilTool = .pen) {
         let now = CACurrentMediaTime()
+        record(phase, x: x, y: y, pressure: pressure)
         lock.withLock {
             let p = CGPoint(x: x * (Self.picture.width - 1), y: y * (Self.picture.height - 1))
             remote.read { read in
                 switch phase {
-                case "down": ghost.begin(at: p, time: now, read: read)
-                case "move": ghost.add(p, time: now, read: read)
+                case "down": ghost.begin(at: p, time: now, pressure: pressure, read: read)
+                case "move": ghost.add(p, time: now, pressure: pressure, read: read)
                 default: ghost.end()
                 }
             }
@@ -186,7 +194,7 @@ final class SelfTest {
             }
         }
         receiver.sendPencil(phase: phase, x: x, y: y, pressure: phase == "up" ? 0 : pressure, azimuth: 1, altitude: 0.9,
-                            rotation: 0.5, tool: .pen)
+                            rotation: 0.5, tool: tool)
     }
 
     /// Pan, zoom and turn in one gesture, as two fingers do.
