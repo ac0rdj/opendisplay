@@ -1094,6 +1094,52 @@ brightness keys while the pointer is on that receiver's display, in steps of
 1/16, or 1/64 with Option+Shift, and shows a brightness overlay on that
 display.
 
+### 6.11 Lossless tiles (`hello.features` `"tiles1"`)
+
+Additive at `pv` 3. A small change, such as a pen stroke, goes out as raw
+pixels instead of through the video codec.
+
+* A receiver that can draw them lists `"tiles1"` in `hello.features`. A sender
+  MUST NOT send tiles to any other receiver.
+* The picture is the decoded NV12 video image, cut into 64x32 tiles, numbered
+  row by row from the top left. Tiles at the right and bottom edge are cut to
+  the picture.
+* A tile frame is `{"tiles":1,"cap":ms,"snd":ms,"w":W,"h":H,"r":0|1}`, a 0x00
+  byte, then little-endian: u8 codec (0 raw, 1 LZ4 block), u8 0, u16 count,
+  u32 raw length, `count` u16 tile numbers, and the payload. The payload is each
+  tile in list order: its luma rows, then its interleaved CbCr rows.
+* `r` is 1 when the tiles only sharpen what the codec left soft. A receiver
+  leaves those out of its frame statistics.
+* Tiles go on top of the last video frame and every tile since. The next video
+  frame replaces all of it. A receiver MUST NOT skip a tile frame.
+* A receiver that gets tiles without having a decoded picture asks for a
+  keyframe (5.3).
+
+### 6.12 Pen lane (`hello.penPort`)
+
+Additive at `pv` 3. Pencil samples get their own TCP connection, so they never
+wait behind other traffic.
+
+* A receiver that offers it puts `penPort` and `penToken` in `hello`. The
+  official receiver listens on its main port + 3.
+* The sender connects and sends `{"type":"penHello","token":<penToken>}` as the
+  first frame. The receiver closes a connection with another token.
+* The receiver then sends `pencil` and `proximity` there. If the lane closes it
+  sends them on the main connection again.
+
+### 6.13 Shortcuts (`action`)
+
+Additive at `pv` 3. A Pencil squeeze, a finger tap or a key on the receiver's
+strip asks for a shortcut: `{"type":"action","action":<name>,"phase":"tap"|"down"|"up"}`.
+
+* A receiver MUST NOT send it unless `welcome.input` contains `"action"`.
+* Names: `undo`, `redo`, `rightClick`, `pan`, `eyedropper`, `shift`, `command`,
+  `option`, `control`, `brushSmaller`, `brushLarger`, `brushTool`, `eraserTool`,
+  `zoomIn`, `zoomOut`, `zoomFit`, `deselect`, `copy`, `paste`, `save`, `delete`,
+  `escape`. A sender ignores names it does not know.
+* `down` and `up` hold a key. The sender MUST release held keys when the
+  session ends.
+
 ## 7. Coordinate spaces and units
 
 The most common third-party bug is a unit mismatch, so here is every space
@@ -1318,3 +1364,4 @@ This file is versioned by git; the authoritative change log is
 | 2026-12-10 | Additive: the input portal, `portal` and the `portal*` messages, direct cable only (section 6.8) |
 | 2026-12-03 | Additive: ProRes frames for receivers that announce `hello.features` `"proresLT"` (section 5.4; `streamConfig.codec` keeps naming the Annex B codec it may switch to); `pencil.pred` for predicted stylus samples (6.1) |
 | 2026-12-03 | Additive: the audio side channel (6.10, `hello.audioPort`/`audioToken`) and receiver brightness (6.9, `hello.brightness`, `brightness`) |
+| 2026-12-26 | Additive: lossless tiles (6.11), the pen lane (6.12), `action` (6.13) |

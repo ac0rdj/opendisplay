@@ -1,3 +1,19 @@
+# This fork: iPad as a pen display
+
+Private fork of peetzweg/opendisplay plus its open PR #545. Everything lands on
+`main` of `origin`. Never push to `upstream`.
+
+- `./dev.sh test|mac|ios|sim` builds and tests. Run one at a time: they share
+  the generated Xcode project.
+- `OpenDisplay --selftest` runs the real sender against the real receiver code
+  over loopback and prints pen-to-ink latency. It needs an idle Mac. Flags go
+  before `--selftest`; `-tileLane NO` compares against the video codec.
+- `OpenDisplay -selftestPort 9000 --selftest` streams a test canvas to the iPad
+  app in a simulator and prints the gestures that come back. Zoom and turn only
+  reach the frontmost app.
+- Keep the 72 Mbps cap in `VideoEncoder`: 500 Mbps has panicked Macs.
+- The Windows sender is only cross-built here (`cargo xwin build`), never run.
+
 # Read first: production quality bar
 
 OpenDisplay is a production app used daily by thousands of people, and most of
