@@ -264,6 +264,6 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.opendisplay120.ios.xcfc5eb
+        PRODUCT_BUNDLE_IDENTIFIER: com.ac0rdj.opendisplay.ipad
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
