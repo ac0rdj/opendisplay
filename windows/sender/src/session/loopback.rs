@@ -226,6 +226,9 @@ pub struct Rx {
     pub closed: bool,
     /// Bytes the sender wrote.
     pub received: usize,
+    wire: opendisplay_proto::Deframer,
+    /// The `strip` messages, which no receiver here acts on.
+    pub strips: Vec<serde_json::Value>,
 }
 
 impl Rx {
@@ -251,6 +254,8 @@ impl Rx {
             begin: Instant::now(),
             closed: false,
             received: 0,
+            wire: opendisplay_proto::Deframer::for_receiver(),
+            strips: Vec::new(),
         };
         let a = rx.session.handle(rx.now(), ReceiverEvent::Connected);
         rx.apply(a);
@@ -284,6 +289,14 @@ impl Rx {
                 Ok(0) => self.closed = true,
                 Ok(n) => {
                     self.received += n;
+                    self.wire.push(&buf[..n]);
+                    while let Ok(Some(frame)) = self.wire.next_frame() {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&frame)
+                            && v["type"] == "strip"
+                        {
+                            self.strips.push(v);
+                        }
+                    }
                     let a = self
                         .session
                         .handle(self.now(), ReceiverEvent::Bytes(&buf[..n]));
@@ -587,6 +600,27 @@ fn a_capture_without_any_image_ends_the_session() {
     assert!(rx.closed, "not left connected with no picture");
     assert_eq!(rx.frames(), 0);
     assert!(sender.saw(|s| matches!(s, Status::NoScreen(why) if why.contains("no image"))));
+}
+
+#[test]
+fn the_receiver_hears_which_app_is_in_front() {
+    let (l, addr) = listen();
+    let sender = Sender::start(at(addr));
+    let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+    rx.pump(600);
+    assert_eq!(rx.strips.len(), 1, "once, not on every look");
+    assert_eq!(rx.strips[0]["ink"], true);
+    SCRIPT.blender.store(true, SeqCst);
+    rx.pump(600);
+    assert_eq!(rx.strips.len(), 2);
+    assert_eq!(rx.strips[1]["ink"], false);
+    assert_eq!(rx.strips[1]["actions"][0], "undo");
+    // A receiver that turned its panel greets again and is told again.
+    let again = ControlMessage::Hello(hello("A"));
+    rx.send(&again);
+    rx.pump(300);
+    assert_eq!(rx.strips.len(), 3);
+    sender.finish().unwrap();
 }
 
 #[test]

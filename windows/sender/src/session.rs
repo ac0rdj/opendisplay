@@ -12,16 +12,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use opendisplay_proto::control::{CursorImg, Ping, StreamConfig};
-use opendisplay_proto::tiles;
+use opendisplay_proto::{encode_frame, tiles};
 use opendisplay_session::sender::{SenderAction, SenderConfig, SenderEvent, SenderSession};
 use opendisplay_session::tile_lane::Limits;
 use opendisplay_session::{CloseReason, Now};
 use tracing::{debug, error, info, warn};
 
+use crate::apps::Profile;
 use crate::console;
 use crate::cursor::{self, CursorPos};
 use crate::desktop::{self, DesktopOptions, DesktopPlan, HELLO_DEBOUNCE, OutputMode};
 use crate::discover::{self, Cable, Net, Target};
+use crate::front;
 use crate::input::Injector;
 use crate::monitor::{DisplayBackend, Monitor, Rect, looks_virtual};
 use crate::pause::{Pause, Step};
@@ -53,6 +55,8 @@ pub struct Options {
 /// to the other screens (PROTOCOL.md §8.2).
 pub const GRACE: Duration = Duration::from_secs(10);
 
+/// How often the app in front is looked up, for the receiver's shortcuts.
+const FRONT_POLL: Duration = Duration::from_millis(250);
 /// How often held contacts are looked after (`Injector::repeat`).
 const HOLD_POLL: Duration = Duration::from_millis(25);
 
@@ -1030,6 +1034,9 @@ fn connection(
     let mut input_released = false;
     let mut cursor_handle: Option<JoinHandle<()>> = None;
     let mut injector: Option<Injector> = None;
+    // The app the receiver's shortcuts are for (`strip`); none after a hello.
+    let mut app: Option<&'static Profile> = None;
+    let mut app_checked = Instant::now();
     let mut pipeline: Option<Pipeline> = None;
     let mut plans: Plans<DesktopPlan> = Plans::new(HELLO_DEBOUNCE);
     let mut capture_fps = 0.0;
@@ -1098,6 +1105,7 @@ fn connection(
                         h.pv.unwrap_or(1)
                     );
                     PenLane::update(&mut pen_lane, &h, peer, cable, &tx);
+                    app = None;
                     match desktop::plan(&h, &wanted) {
                         Ok(p) => {
                             info!("plan: {p}");
@@ -1153,6 +1161,17 @@ fn connection(
                     break 'outer Outcome::Lost;
                 }
                 SenderAction::Warn(w) => warn!("{w}"),
+            }
+        }
+        // After the welcome, which the actions above sent.
+        if greeted.is_some() && (app.is_none() || app_checked.elapsed() >= FRONT_POLL) {
+            app_checked = Instant::now();
+            let now = front::profile();
+            if app != Some(now) {
+                app = Some(now);
+                let bytes = encode_frame(now.message().as_bytes());
+                queued.fetch_add(bytes.len(), Ordering::Relaxed);
+                let _ = wtx.send((bytes, Out::Control));
             }
         }
         if queued.load(Ordering::Relaxed) > MAX_QUEUED {

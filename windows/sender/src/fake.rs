@@ -38,6 +38,8 @@ pub struct Script {
     pub black_attempts: AtomicUsize,
     /// Input events that reached the injector.
     pub input: AtomicUsize,
+    /// Blender is in front.
+    pub blender: AtomicBool,
     /// `Injector::release` calls (held contacts let go).
     pub input_released: AtomicUsize,
 }
@@ -57,6 +59,7 @@ pub static SCRIPT: Script = Script {
     encodes: AtomicUsize::new(0),
     black_attempts: AtomicUsize::new(0),
     input: AtomicUsize::new(0),
+    blender: AtomicBool::new(false),
     input_released: AtomicUsize::new(0),
 };
 
@@ -74,6 +77,7 @@ impl Script {
             &self.no_image,
             &self.ignore_force,
             &self.black_fails,
+            &self.blender,
         ] {
             b.store(false, SeqCst);
         }
@@ -167,6 +171,19 @@ pub mod cursor {
 
     pub fn sprite(_: Handle, _: &Rect) -> Option<CursorImg> {
         None
+    }
+}
+
+pub mod front {
+    use super::*;
+    use crate::apps::{BLENDER, Profile, STANDARD};
+
+    pub fn profile() -> &'static Profile {
+        if SCRIPT.blender.load(SeqCst) {
+            &BLENDER
+        } else {
+            &STANDARD
+        }
     }
 }
 

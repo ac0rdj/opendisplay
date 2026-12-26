@@ -37,6 +37,7 @@ pub mod adb;
 pub mod annexb;
 #[cfg(windows)]
 pub mod app;
+pub mod apps;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
@@ -56,6 +57,8 @@ pub mod doctor;
 pub mod driver;
 #[cfg(windows)]
 pub mod encoder;
+#[cfg(windows)]
+pub mod front;
 pub mod hevc;
 #[cfg(windows)]
 pub mod input;
@@ -64,6 +67,7 @@ pub mod keys;
 pub mod layout;
 pub mod modes;
 pub mod monitor;
+pub mod navigate;
 pub mod pause;
 #[cfg(windows)]
 pub mod pictures;
@@ -82,4 +86,4 @@ pub mod video;
 #[cfg(all(test, not(windows)))]
 mod fake;
 #[cfg(all(test, not(windows)))]
-use fake::{console, cursor, display, input, video};
+use fake::{console, cursor, display, front, input, video};

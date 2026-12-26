@@ -2,6 +2,7 @@
 //! monitor's rectangle. Touch drives the mouse (as the Mac sender does),
 //! scroll drives the wheel, Pencil is a synthetic pen with pressure and tilt.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use opendisplay_proto::control::{Pencil, PencilPhase, Proximity, Scroll, Touch, TouchPhase};
@@ -14,13 +15,18 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SetCursorPos,
+    GetCursorPos, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
+    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SetCursorPos,
 };
 
-use crate::keys::Keys;
+use crate::front;
+use crate::keys::{self, Keys};
 use crate::monitor::Rect;
+use crate::navigate::{Do, Navigator};
 use crate::touch::{self, Fingers};
+
+/// Holds Control for the eraser (`Profile::erases_with_control`).
+const ERASER: &str = "the eraser";
 
 /// Wheel units per video pixel of finger travel (120 = one notch).
 const WHEEL_PER_PIXEL: f64 = 2.0;
@@ -33,11 +39,15 @@ pub struct Injector {
     /// The last sample of a pen that touches, and when it was injected.
     pen_held: Option<(POINTER_TYPE_INFO, Instant)>,
     pen_in_range: bool,
+    /// Where the pen was last.
+    pen_at: Option<POINT>,
     mouse_down: bool,
     /// Which end the pen shows. It only changes with the pen up.
     eraser: bool,
     keys: Keys,
     fingers: Fingers,
+    /// The fingers instead, over an app that wants a mouse.
+    navigator: Navigator,
     wheel_acc: (f64, f64),
 }
 
@@ -50,10 +60,12 @@ impl Injector {
             pen_down: false,
             pen_held: None,
             pen_in_range: false,
+            pen_at: None,
             mouse_down: false,
             eraser: false,
             keys: Keys::default(),
             fingers: Fingers::default(),
+            navigator: Navigator::default(),
             wheel_acc: (0.0, 0.0),
         }
     }
@@ -147,6 +159,7 @@ impl Injector {
             return false;
         };
         let p = self.to_screen(x, y);
+        self.pen_at = Some(p);
         let info = POINTER_TYPE_INFO {
             r#type: PT_PEN,
             Anonymous: POINTER_TYPE_INFO_0 {
@@ -191,14 +204,53 @@ impl Injector {
         }
     }
 
-    /// Fingers as real touch contacts (`touches`).
+    /// Fingers (`touches`) as real touch contacts, or as a mouse where the
+    /// app under them needs that. Settled when the first one lands.
     pub fn touches(&mut self, raw: &serde_json::Value) {
-        let now = touch::points(raw)
+        let now: BTreeMap<u32, POINT> = touch::points(raw)
             .into_iter()
             .map(|(id, (x, y))| (id, self.to_screen(x, y)))
             .collect();
+        let lands = !self.fingers.held()
+            && now
+                .values()
+                .next()
+                .is_some_and(|p| front::profile_at(p.x, p.y).navigates);
+        if lands || !self.navigator.is_idle() {
+            let down = now
+                .iter()
+                .map(|(id, p)| (*id, (f64::from(p.x), f64::from(p.y))))
+                .collect();
+            let todo = self.navigator.update(&down, Instant::now());
+            return self.navigate(todo);
+        }
         let cancelled = raw.get("phase").and_then(|p| p.as_str()) == Some("cancelled");
         self.fingers.update(now, cancelled);
+    }
+
+    fn navigate(&mut self, todo: Vec<Do>) {
+        for step in todo {
+            match step {
+                Do::To((x, y)) => unsafe {
+                    let _ = SetCursorPos(x.round() as i32, y.round() as i32);
+                },
+                Do::By((x, y)) => unsafe {
+                    let mut at = POINT::default();
+                    if GetCursorPos(&mut at).is_ok() {
+                        let _ = SetCursorPos(at.x + x.round() as i32, at.y + y.round() as i32);
+                    }
+                },
+                Do::Middle(true) => Self::buttons(MOUSEEVENTF_MIDDLEDOWN, 0),
+                Do::Middle(false) => Self::buttons(MOUSEEVENTF_MIDDLEUP, 0),
+                Do::Shift(on) if !self.keys.holds(VK_SHIFT) => keys::send(VK_SHIFT.0, on),
+                Do::Shift(_) => {}
+                Do::Wheel(notches) => Self::buttons(MOUSEEVENTF_WHEEL, notches * 120),
+                Do::Click => {
+                    Self::buttons(MOUSEEVENTF_LEFTDOWN, 0);
+                    Self::buttons(MOUSEEVENTF_LEFTUP, 0);
+                }
+            }
+        }
     }
 
     /// A key or button from the iPad's gestures and key strip (`action`).
@@ -209,13 +261,16 @@ impl Injector {
                 Self::buttons(MOUSEEVENTF_RIGHTDOWN, 0);
                 Self::buttons(MOUSEEVENTF_RIGHTUP, 0);
             }
-            (name, phase) => self.keys.action(name, phase),
+            (name, phase) => self.keys.action(name, phase, front::profile()),
         }
     }
 
     pub fn pencil(&mut self, p: &Pencil) {
+        let mut carves = false;
         if !self.pen_down {
-            self.eraser = p.tool.as_deref() == Some("eraser");
+            let erases = p.tool.as_deref() == Some("eraser");
+            carves = erases && front::profile().erases_with_control;
+            self.eraser = erases && !carves;
         }
         let rotation = p.rotation.to_degrees().rem_euclid(360.0) as u32 % 360;
         // Tilt from iOS altitude (pi/2 = perpendicular) and azimuth.
@@ -227,6 +282,19 @@ impl Injector {
         let pressure = (p.pressure.clamp(0.0, 1.0) * 1024.0) as u32;
         let (flags, pressure) = match p.phase {
             PencilPhase::Down => {
+                // The hand rests on the glass while the pen works.
+                let stop = self.navigator.cancel();
+                self.navigate(stop);
+                // An iPad without hover jumps from stroke to stroke. Blender
+                // begins a stroke where the last move left the pointer, and
+                // would join the two.
+                if self.pen_at != Some(self.to_screen(p.x, p.y)) {
+                    let hover = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+                    self.inject_pen(p.x, p.y, hover, 0, tilt, rotation);
+                }
+                if carves {
+                    self.keys.hold(ERASER, VK_CONTROL);
+                }
                 self.pen_down = true;
                 (
                     POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
@@ -244,7 +312,8 @@ impl Injector {
             _ => (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE, 0), // hover
         };
         self.pen_in_range = true;
-        if !self.inject_pen(p.x, p.y, flags, pressure, tilt, rotation) {
+        let injected = self.inject_pen(p.x, p.y, flags, pressure, tilt, rotation);
+        if !injected {
             // No pen support: behave like a finger.
             let phase = match p.phase {
                 PencilPhase::Down => TouchPhase::Began,
@@ -258,6 +327,9 @@ impl Injector {
                 y: p.y,
                 t: None,
             });
+        }
+        if p.phase == PencilPhase::Up {
+            self.keys.let_go(ERASER);
         }
     }
 
@@ -291,6 +363,9 @@ impl Injector {
     pub fn release(&mut self) {
         self.keys.release();
         self.fingers.release();
+        let stop = self.navigator.cancel();
+        self.navigate(stop);
+        self.navigator = Navigator::default();
         if self.mouse_down {
             Self::buttons(MOUSEEVENTF_LEFTUP, 0);
             self.mouse_down = false;

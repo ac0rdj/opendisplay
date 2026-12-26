@@ -133,7 +133,10 @@ Right-click the icon for the menu:
   pulled, OpenDisplay waits and reconnects by itself (over Wi-Fi to a receiver
   you picked).
 - **Touch** moves the mouse: tap to click, drag to drag. **Two fingers** scroll.
+  The iPad app sends real touch instead, so a drawing app uses its own gestures.
   **Apple Pencil** works as a pen, with pressure and tilt.
+- **Blender:** one finger orbits, two pan and pinch to zoom, a tap clicks. The
+  Pencil's eraser carves in (Control), and the iPad shows Blender's shortcuts.
 - **Text too small or too big?** Press **Size** next to the device in the
   window. OpenDisplay starts at 200% for Retina screens.
 
@@ -311,6 +314,7 @@ other frames, a keyframe first); it fails if any frame breaks them.
 | Flow control | at most 2 encoded frames queued; a slow link lowers the capture rate instead of dropping encoded frames |
 | Virtual monitor | any IddCx virtual display driver; attach via `SetDisplayConfig` with its path added to the active ones (else `ChangeDisplaySettingsEx`), mode via `ChangeDisplaySettingsEx`, scaling via the (undocumented) DisplayConfig DPI-scale info that Settings uses, detach on session end |
 | Input | `SetCursorPos` + `SendInput` (touch, wheel), `InjectSyntheticPointerInput` `PT_PEN` (Pencil) and `PT_TOUCH` (fingers), repeated every 50 ms while they hold still |
+| App in front | `src/apps.rs`: gestures, keys, eraser and the receiver's shortcut buttons per app (PROTOCOL.md §6.13 `strip`); `src/navigate.rs`: fingers as Blender's middle-button drags and wheel |
 | Battery saver | `desktop.max_fps` capped at 30, bitrate x0.6, cursor polled every 16 ms; the tray's Automatic mode follows `GetSystemPowerStatus` (on battery or energy saver) and `WM_POWERBROADCAST` |
 
 ### Building

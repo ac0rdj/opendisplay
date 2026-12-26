@@ -2,95 +2,83 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-pub struct Stroke {
-    pub key: VIRTUAL_KEY,
-    pub modifiers: &'static [VIRTUAL_KEY],
-}
-
-/// `None` for names this sender does not know and for `rightClick`, which is
-/// a mouse button.
-pub fn stroke(action: &str) -> Option<Stroke> {
-    const CTRL: &[VIRTUAL_KEY] = &[VK_CONTROL];
-    let (key, modifiers): (VIRTUAL_KEY, &'static [VIRTUAL_KEY]) = match action {
-        "undo" => (VK_Z, CTRL),
-        "redo" => (VK_Y, CTRL),
-        "pan" => (VK_SPACE, &[]),
-        "eyedropper" | "option" => (VK_MENU, &[]),
-        "shift" => (VK_SHIFT, &[]),
-        "command" | "control" => (VK_CONTROL, &[]),
-        "brushSmaller" => (VK_OEM_4, &[]),
-        "brushLarger" => (VK_OEM_6, &[]),
-        "brushTool" => (VK_B, &[]),
-        "eraserTool" => (VK_E, &[]),
-        "zoomIn" => (VK_OEM_PLUS, CTRL),
-        "zoomOut" => (VK_OEM_MINUS, CTRL),
-        "zoomFit" => (VK_0, CTRL),
-        "deselect" => (VK_D, CTRL),
-        "copy" => (VK_C, CTRL),
-        "paste" => (VK_V, CTRL),
-        "save" => (VK_S, CTRL),
-        "delete" => (VK_DELETE, &[]),
-        "escape" => (VK_ESCAPE, &[]),
-        _ => return None,
-    };
-    Some(Stroke { key, modifiers })
-}
+use crate::apps::Profile;
 
 /// Keys the iPad holds down, so a lost session lets go of them.
 #[derive(Default)]
 pub struct Keys {
-    held: Vec<VIRTUAL_KEY>,
+    /// By the action that pressed it: the app in front, and so the key, may
+    /// be another one by the time it is let go.
+    held: Vec<(String, u16)>,
 }
 
 impl Keys {
-    pub fn action(&mut self, name: &str, phase: &str) {
-        let Some(s) = stroke(name) else { return };
+    pub fn holds(&self, key: VIRTUAL_KEY) -> bool {
+        self.held.iter().any(|(_, k)| *k == key.0)
+    }
+
+    pub fn action(&mut self, name: &str, phase: &str, app: &Profile) {
+        if phase == "up" {
+            return self.let_go(name);
+        }
+        let Some((key, modifiers)) = app.stroke(name) else {
+            return;
+        };
         match phase {
             "tap" => {
                 // A modifier already held stays held afterwards.
-                let extra: Vec<_> = s
-                    .modifiers
+                let extra: Vec<_> = modifiers
                     .iter()
-                    .filter(|m| !self.held.contains(m))
+                    .filter(|m| !self.holds(VIRTUAL_KEY(**m)))
                     .collect();
                 extra.iter().for_each(|m| send(**m, true));
-                send(s.key, true);
-                send(s.key, false);
+                send(key, true);
+                send(key, false);
                 extra.iter().rev().for_each(|m| send(**m, false));
             }
-            "down" if !self.held.contains(&s.key) => {
-                self.held.push(s.key);
-                send(s.key, true);
-            }
-            "up" => {
-                if let Some(i) = self.held.iter().position(|k| *k == s.key) {
-                    self.held.remove(i);
-                    send(s.key, false);
-                }
-            }
+            "down" => self.hold(name, VIRTUAL_KEY(key)),
             _ => {}
         }
     }
 
+    pub fn hold(&mut self, name: &str, key: VIRTUAL_KEY) {
+        if !self.holds(key) {
+            self.held.push((name.into(), key.0));
+            send(key.0, true);
+        }
+    }
+
+    pub fn let_go(&mut self, name: &str) {
+        if let Some(i) = self.held.iter().position(|(n, _)| n == name) {
+            send(self.held.remove(i).1, false);
+        }
+    }
+
     pub fn release(&mut self) {
-        for key in self.held.drain(..) {
+        for (_, key) in self.held.drain(..) {
             send(key, false);
         }
     }
 }
 
-fn send(key: VIRTUAL_KEY, down: bool) {
+/// With the scan code a keyboard would send: apps that read raw input tell
+/// the left Shift from the right one, and Delete from the number pad, by it.
+pub fn send(key: u16, down: bool) {
+    let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if key == VK_DELETE.0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
     let input = INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: key,
-                wScan: 0,
-                dwFlags: if down {
-                    KEYBD_EVENT_FLAGS(0)
-                } else {
-                    KEYEVENTF_KEYUP
-                },
+                wVk: VIRTUAL_KEY(key),
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
