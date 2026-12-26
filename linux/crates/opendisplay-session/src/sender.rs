@@ -84,6 +84,7 @@ pub enum SenderAction {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SenderCounters {
     pub video_frames: u64,
+    pub tile_messages: u64,
     pub video_bytes: u64,
     /// Frames dropped while waiting for the encoder to produce the requested IDR.
     pub dropped_awaiting_idr: u64,
@@ -218,6 +219,17 @@ impl SenderSession {
         self.counters.video_frames += 1;
         self.counters.video_bytes += payload.len() as u64;
         vec![SenderAction::Send(encode_frame(&payload))]
+    }
+
+    /// A tile message (§6.11). Dropped while an IDR is pending, like any
+    /// frame that builds on a picture the receiver may not have.
+    pub fn push_tiles(&mut self, payload: &[u8]) -> Vec<SenderAction> {
+        if !self.ready_for_video() || self.need_idr {
+            return vec![];
+        }
+        self.counters.tile_messages += 1;
+        self.counters.video_bytes += payload.len() as u64;
+        vec![SenderAction::Send(encode_frame(payload))]
     }
 
     /// Announce the selected operating point before the first frame and after

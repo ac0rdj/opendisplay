@@ -714,3 +714,18 @@ fn optional_input_is_announced_then_passed_through() {
         );
     }
 }
+
+#[test]
+fn tiles_wait_for_the_keyframe_they_build_on() {
+    let mut h = Harness::new(hello());
+    h.connect();
+    assert!(h.tx.push_tiles(b"{\"tiles\":1,").is_empty(), "IDR pending");
+    let now = h.tx_now();
+    assert_eq!(
+        h.tx.push_encoded_frame(now, &idr(SPS_320X180), true, None)
+            .len(),
+        1
+    );
+    assert_eq!(h.tx.push_tiles(b"{\"tiles\":1,").len(), 1);
+    assert_eq!(h.tx.counters.tile_messages, 1);
+}

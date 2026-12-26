@@ -124,9 +124,31 @@ pub struct Hello {
         deserialize_with = "lenient_power"
     )]
     pub power: Option<Vec<String>>,
+    /// Optional things the receiver can do, such as `"tiles1"` (§6.11).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_power"
+    )]
+    pub features: Option<Vec<String>>,
+    /// TCP port for the pen's own connection, and what proves that a
+    /// connection belongs to this `hello` (§6.12).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_opt_u32"
+    )]
+    pub pen_port: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_token: Option<String>,
 }
 
 impl Hello {
+    /// Whether `hello.features` lists `name`.
+    pub fn has_feature(&self, name: &str) -> bool {
+        self.features.iter().flatten().any(|f| f == name)
+    }
+
     /// The validated panel facts, or `None` when `panel` is absent or fails
     /// §6.7 validation (then the sender falls back to the deprecated fields).
     pub fn panel_facts(&self) -> Option<PanelFacts> {

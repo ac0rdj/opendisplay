@@ -15,6 +15,7 @@ pub mod cursor;
 pub mod desktop;
 pub mod receiver;
 pub mod sender;
+pub mod tile_lane;
 
 use std::collections::HashSet;
 use std::time::Duration;
