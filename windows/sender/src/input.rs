@@ -2,6 +2,8 @@
 //! monitor's rectangle. Touch drives the mouse (as the Mac sender does),
 //! scroll drives the wheel, Pencil is a synthetic pen with pressure and tilt.
 
+use std::time::Instant;
+
 use opendisplay_proto::control::{Pencil, PencilPhase, Proximity, Scroll, Touch, TouchPhase};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::POINT;
@@ -28,6 +30,8 @@ pub struct Injector {
     pen: Option<HSYNTHETICPOINTERDEVICE>,
     pen_tried: bool,
     pen_down: bool,
+    /// The last sample of a pen that touches, and when it was injected.
+    pen_held: Option<(POINTER_TYPE_INFO, Instant)>,
     pen_in_range: bool,
     mouse_down: bool,
     /// Which end the pen shows. It only changes with the pen up.
@@ -44,6 +48,7 @@ impl Injector {
             pen: None,
             pen_tried: false,
             pen_down: false,
+            pen_held: None,
             pen_in_range: false,
             mouse_down: false,
             eraser: false,
@@ -170,6 +175,13 @@ impl Injector {
                 },
             },
         };
+        // It goes out again as an update, not as a second down.
+        self.pen_held = flags.contains(POINTER_FLAG_INCONTACT).then(|| {
+            let mut again = info;
+            again.Anonymous.penInfo.pointerInfo.pointerFlags =
+                POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+            (again, Instant::now())
+        });
         match unsafe { InjectSyntheticPointerInput(dev, &[info]) } {
             Ok(()) => true,
             Err(e) => {
@@ -254,6 +266,24 @@ impl Injector {
             self.pen_in_range = false;
             // Leaving hover range: an update without INRANGE.
             self.inject_pen(p.x, p.y, POINTER_FLAG_UPDATE, 0, (0, 0), 0);
+        }
+    }
+
+    /// Whether `repeat` has something to keep down.
+    pub fn held(&self) -> bool {
+        self.pen_held.is_some() || self.fingers.held()
+    }
+
+    /// Keep a pen and fingers that hold still down (`touch::REPEAT`).
+    pub fn repeat(&mut self) {
+        self.fingers.repeat();
+        if let (Some(pen), Some((info, at))) = (self.pen, &mut self.pen_held)
+            && at.elapsed() >= touch::REPEAT
+        {
+            *at = Instant::now();
+            if let Err(e) = unsafe { InjectSyntheticPointerInput(pen, &[*info]) } {
+                debug!("pen injection failed: {e}");
+            }
         }
     }
 

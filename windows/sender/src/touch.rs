@@ -2,6 +2,7 @@
 //! contacts, so a drawing app pans, zooms and turns with its own gestures.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -14,6 +15,10 @@ use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::PT_TOUCH;
 
 const MAX_CONTACTS: usize = 10;
+
+/// Windows cancels an injected contact that is not updated for a while, and a
+/// receiver sends nothing for one that holds still: it is repeated this often.
+pub const REPEAT: Duration = Duration::from_millis(50);
 
 /// The fingers down after a message, by id: normalized positions.
 pub fn points(raw: &Value) -> BTreeMap<u32, (f64, f64)> {
@@ -34,6 +39,7 @@ pub struct Fingers {
     device: Option<HSYNTHETICPOINTERDEVICE>,
     tried: bool,
     down: BTreeMap<u32, POINT>,
+    injected: Option<Instant>,
 }
 
 impl Fingers {
@@ -75,10 +81,22 @@ impl Fingers {
                 Err(e) => warn!("no synthetic touch: {e}"),
             }
         }
+        self.injected = Some(Instant::now());
         if let Some(d) = self.device
             && let Err(e) = unsafe { InjectSyntheticPointerInput(d, &contacts) }
         {
             debug!("touch injection failed: {e}");
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        !self.down.is_empty()
+    }
+
+    /// Keep fingers that hold still down (`REPEAT`).
+    pub fn repeat(&mut self) {
+        if self.held() && self.injected.is_none_or(|t| t.elapsed() >= REPEAT) {
+            self.update(self.down.clone(), false);
         }
     }
 

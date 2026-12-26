@@ -53,6 +53,9 @@ pub struct Options {
 /// to the other screens (PROTOCOL.md §8.2).
 pub const GRACE: Duration = Duration::from_secs(10);
 
+/// How often held contacts are looked after (`Injector::repeat`).
+const HOLD_POLL: Duration = Duration::from_millis(25);
+
 /// Battery saver: frame-rate cap and bitrate share.
 pub const POWER_SAVING_FPS: f32 = 30.0;
 const POWER_SAVING_BITRATE: f64 = 0.6;
@@ -1176,6 +1179,10 @@ fn connection(
             .map(|d| d.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(100));
+        let timeout = match injector.as_ref() {
+            Some(i) if i.held() => timeout.min(HOLD_POLL),
+            _ => timeout,
+        };
         let now = clock.now();
         pending = match rx.recv_timeout(timeout) {
             Ok(Event::Bytes(b)) => session.handle(now, SenderEvent::Bytes(&b)),
@@ -1482,6 +1489,9 @@ fn connection(
             }
             (false, true) => input_released = false,
             _ => {}
+        }
+        if let Some(i) = injector.as_mut().filter(|_| live) {
+            i.repeat();
         }
         if lock_checked.elapsed() >= LOCK_POLL {
             lock_checked = Instant::now();

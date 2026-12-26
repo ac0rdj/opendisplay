@@ -208,6 +208,10 @@ pub mod input {
         pub fn proximity(&mut self, _: &Proximity) {
             SCRIPT.input.fetch_add(1, SeqCst);
         }
+        pub fn held(&self) -> bool {
+            false
+        }
+        pub fn repeat(&mut self) {}
         pub fn release(&mut self) {
             SCRIPT.input_released.fetch_add(1, SeqCst);
         }
