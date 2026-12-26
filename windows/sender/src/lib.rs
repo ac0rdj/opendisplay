@@ -40,6 +40,8 @@ pub mod app;
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
+pub mod coder;
+#[cfg(windows)]
 pub mod console;
 #[cfg(windows)]
 pub mod cursor;

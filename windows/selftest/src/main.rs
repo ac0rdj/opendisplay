@@ -3,15 +3,31 @@
 #[cfg(windows)]
 mod artwork;
 #[cfg(windows)]
+mod canvas;
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod remote;
+#[cfg(windows)]
+mod stage;
+#[cfg(windows)]
 mod stats;
+#[cfg(windows)]
+mod stream;
 
 #[cfg(windows)]
 #[derive(clap::Parser)]
 enum Command {
     /// Encoders and tiles on a drawn picture. Shows nothing, needs no desktop.
     Encoder(encoder::Args),
+    /// Strokes from a drawn picture to the decoded one, with and without
+    /// tiles. Shows nothing, needs no desktop.
+    Stream(stream::Args),
+    /// The real sender on a real screen: pen, fingers and latency. Covers
+    /// the screen for about two minutes and moves the pointer.
+    Desktop(desktop::Args),
 }
 
 #[cfg(windows)]
@@ -25,6 +41,8 @@ fn main() -> anyhow::Result<()> {
         .init();
     match Command::parse() {
         Command::Encoder(args) => encoder::run(&args),
+        Command::Stream(args) => stream::run(&args),
+        Command::Desktop(args) => desktop::run(&args),
     }
 }
 
