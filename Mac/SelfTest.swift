@@ -103,6 +103,8 @@ final class SelfTest {
         await motion(canvas)
         await exactness()
         report(canvas)
+        await abuse(canvas)
+        say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
         canvas.close()
         return failures.isEmpty ? 0 : 1
     }
@@ -167,7 +169,7 @@ final class SelfTest {
         }
     }
 
-    private func sample(_ phase: String, x: Double, y: Double) {
+    private func sample(_ phase: String, x: Double, y: Double, pressure: Double = 0.6) {
         let now = CACurrentMediaTime()
         lock.withLock {
             let p = CGPoint(x: x * (Self.picture.width - 1), y: y * (Self.picture.height - 1))
@@ -183,7 +185,7 @@ final class SelfTest {
                 if ghost.ink(at: now, tip: p) != nil { ghostShown += 1 }
             }
         }
-        receiver.sendPencil(phase: phase, x: x, y: y, pressure: phase == "up" ? 0 : 0.6, azimuth: 1, altitude: 0.9,
+        receiver.sendPencil(phase: phase, x: x, y: y, pressure: phase == "up" ? 0 : pressure, azimuth: 1, altitude: 0.9,
                             rotation: 0.5, tool: .pen)
     }
 
@@ -265,7 +267,51 @@ final class SelfTest {
         say("picture updates while drawing: \(tileUpdates) tiles, \(videoFrames) video frames")
         say("instant ink ready for \(ghostAsked == 0 ? 0 : ghostShown * 100 / ghostAsked)% of moves")
         if let tiles = sender.tileSummary { say("last seconds, " + tiles) }
-        say(failures.isEmpty ? "PASS" : "FAIL: \(failures.count)")
+    }
+
+    /// What a hurried hand does, and a cable that comes out mid-stroke.
+    private func abuse(_ canvas: TestCanvas) async {
+        func pause(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        canvas.resetPen()
+        for i in 0..<40 {
+            let x = 0.2 + Double(i % 8) * 0.07, y = 0.2 + Double(i / 8) * 0.1
+            sample("down", x: x, y: y); await pause(4)
+            sample("up", x: x, y: y); await pause(25)
+        }
+        await pause(300)
+        check(canvas.downs == 40 && canvas.ups == 40, "40 quick dots: \(canvas.downs) down, \(canvas.ups) up")
+
+        canvas.resetPen()
+        for i in 0...200 {
+            sample(i == 0 ? "down" : "move", x: 0.2 + Double(i) / 400, y: 0.5, pressure: Double(i) / 200); await pause(4)
+        }
+        sample("up", x: 0.7, y: 0.5)
+        await pause(200)
+        let got = canvas.pressures
+        check(got.count == 201 && zip(got, 0...200).allSatisfy { abs($0 - Double($1) / 200) < 0.01 },
+              "a pressure ramp arrives step by step (\(Set(got).count) levels of 201)")
+
+        canvas.resetPen(); canvas.resetGestures()
+        for i in 0...60 { sample(i == 0 ? "down" : "move", x: 0.3 + Double(i) / 200, y: 0.6); await pause(4) }
+        sample("up", x: 0.6, y: 0.6)
+        receiver.sendScroll(dx: 0, dy: 0, phase: "began")
+        for _ in 0..<60 { receiver.sendScroll(dx: 4, dy: 2, phase: "changed"); await pause(4) }
+        receiver.sendScroll(dx: 0, dy: 0, phase: "ended")
+        await pause(400)
+        check(abs(canvas.pan.x - 120) < 3 && canvas.ups == 1, "a pan right after the pen lifts arrives whole (\(Int(canvas.pan.x)) of 120 pt)")
+
+        canvas.resetPen()
+        for i in 0...60 { sample(i == 0 ? "down" : "move", x: 0.3 + Double(i) / 200, y: 0.7); await pause(4) }
+        var began = CACurrentMediaTime()
+        receiver.stop()
+        let released = await wait(5) { canvas.ups == 1 }
+        check(released, String(format: "pulled mid-stroke: the pen is let go after %.0f ms", (CACurrentMediaTime() - began) * 1000))
+        await pause(1000)
+        let frames = videoFrames
+        began = CACurrentMediaTime()
+        receiver.start(port: Self.port)
+        let back = await wait(15) { self.videoFrames > frames }
+        check(back, String(format: "plugged back in: a picture after %.1f s", CACurrentMediaTime() - began))
     }
 }
 
@@ -319,6 +365,9 @@ private final class TestCanvas {
             try? await Task.sleep(for: .milliseconds(8))
         }
     }
+    var downs: Int { view.downs }
+    var ups: Int { view.ups }
+    func resetPen() { view.downs = 0; view.ups = 0; view.pressures = [] }
     func resetGestures() { view.pan = .zero; view.zoom = 1; view.turn = 0; view.order = "" }
     func median(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.sorted()[v.count / 2] }
 
@@ -326,7 +375,7 @@ private final class TestCanvas {
     private final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 
     private final class InkView: NSView {
-        var foreign = 0
+        var foreign = 0, downs = 0, ups = 0
         var samples = 0, pressures: [Double] = [], sawTilt = false, sawRotation = false
         var inputMs: [Double] = []
         var pan = CGPoint.zero, zoom = 1.0, turn = 0.0, order = ""
@@ -347,7 +396,7 @@ private final class TestCanvas {
         }
 
         override func mouseDown(with event: NSEvent) {
-            note(event)
+            note(event); downs += 1
             strokes.append([convert(event.locationInWindow, from: nil)])
         }
 
@@ -364,7 +413,7 @@ private final class TestCanvas {
                                    width: abs(from.x - p.x), height: abs(from.y - p.y)).insetBy(dx: -6, dy: -6))
         }
 
-        override func mouseUp(with event: NSEvent) { note(event) }
+        override func mouseUp(with event: NSEvent) { note(event); ups += 1 }
 
         override func scrollWheel(with event: NSEvent) {
             pan.x += event.scrollingDeltaX; pan.y += event.scrollingDeltaY
