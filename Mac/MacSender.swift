@@ -496,21 +496,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // before the first encoder is created. Legacy receivers omit the
             // new fields and retain the existing H.264 behavior.
             let info = try await waitForHello()
-            let content = try await SCShareableContent.current
-            guard let display = content.displays.first else {
-                throw NSError(domain: "MacSender", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "no displays found"])
-            }
-            // SCDisplay.width/height are POINTS. Capturing at points on a
-            // Retina panel discards half the raster before the encoder ever
-            // sees it, and no quality setting can bring it back — read the
-            // true pixel size from the active display mode.
-            let displayMode = CGDisplayCopyDisplayMode(display.displayID)
-            let pixelsW = displayMode?.pixelWidth ?? display.width
-            let pixelsH = displayMode?.pixelHeight ?? display.height
-            try await startCapture(display: display,
-                                   sourcePixelsWide: pixelsW, sourcePixelsHigh: pixelsH,
-                                   receiver: info)
+            try await startMirroring(info)
 
         case .extend:
             // awaitingWake is queue-confined — read it there before surfacing.
@@ -1054,17 +1040,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             do {
                 switch mode {
                 case .mirror:
-                    let content = try await SCShareableContent.current
-                    guard let display = content.displays.first else {
-                        throw NSError(domain: "MacSender", code: 1,
-                                      userInfo: [NSLocalizedDescriptionKey: "no display found"])
-                    }
-                    let displayMode = CGDisplayCopyDisplayMode(display.displayID)
-                    try await startCapture(
-                        display: display,
-                        sourcePixelsWide: displayMode?.pixelWidth ?? display.width,
-                        sourcePixelsHigh: displayMode?.pixelHeight ?? display.height,
-                        receiver: target)
+                    try await startMirroring(target)
                 case .extend:
                     // A colour change needs a new display: its primaries are
                     // fixed at creation, so a resize would keep the old ones.
@@ -1777,10 +1753,39 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         Task { await status("Capture stopped: \(error.localizedDescription)") }
         // E.g. display sleep can tear the virtual display down underneath the
         // stream — rebuild instead of sitting dead until an app restart.
-        guard !stopped, mode == .extend else { return }
+        guard !stopped else { return }
         invalidateCapturePipeline()
         self.stream = nil
         scheduleCaptureRecovery()
+    }
+
+    /// The screen with the menu bar, which mirroring shows. The list has no
+    /// fixed order, so its first entry can be another monitor.
+    private static func mainDisplay(in content: SCShareableContent) -> SCDisplay? {
+        content.displays.first { $0.displayID == CGMainDisplayID() } ?? content.displays.first
+    }
+
+    /// Show the main screen on the receiver, and let its pen and fingers work it.
+    private func startMirroring(_ info: PhoneInfo) async throws {
+        let content = try await SCShareableContent.current
+        guard let display = Self.mainDisplay(in: content) else {
+            throw NSError(domain: "MacSender", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "no displays found"])
+        }
+        // SCDisplay.width/height are points. Capturing at points on a Retina
+        // panel discards half the raster before the encoder ever sees it, so
+        // read the true pixel size from the active display mode.
+        let displayMode = CGDisplayCopyDisplayMode(display.displayID)
+        inputInjector = InputInjector(displayID: display.displayID, pointerHandoff: pointerHandoff,
+                                      steadyLink: isWired)
+        try await startCapture(display: display,
+                               sourcePixelsWide: displayMode?.pixelWidth ?? display.width,
+                               sourcePixelsHigh: displayMode?.pixelHeight ?? display.height,
+                               receiver: info)
+        if UserDefaults.standard.bool(forKey: "pencilProbe") {
+            let id = display.displayID
+            Task { @MainActor in PencilProbeCanvas.show(on: id) }
+        }
     }
 
     /// Retry until capture is back. Per issue #29 fix-plan point 1: a dead
