@@ -10,6 +10,7 @@ struct PencilSettingsSection: View {
     @AppStorage(PencilSettings.threeFingerTapKey) private var threeFingerTap = HostAction.redo.rawValue
     @AppStorage(PencilSettings.instantInkKey) private var instantInk = true
     @AppStorage(PencilSettings.fastInputKey) private var fastInput = true
+    @AppStorage(PencilSettings.hidePointerKey) private var hidePointer = true
     @AppStorage(PencilSettings.hapticsKey) private var haptics = true
     @AppStorage(PencilSettings.stripKey) private var strip = true
     @AppStorage(PencilSettings.fingersNavigateKey) private var fingersNavigate = true
@@ -61,14 +62,15 @@ struct PencilSettingsSection: View {
         }
 
         Section {
+            Toggle("Hide pointer while drawing", isOn: $hidePointer)
             Toggle("Instant ink", isOn: $instantInk)
             Toggle("Fastest Pencil input", isOn: $fastInput)
             Toggle("Predict on the computer too", isOn: $prediction)
             Toggle("Start in Scroll mode", isOn: $startsScrolling)
         } header: {
-            Text("Drawing speed")
+            Text("Drawing")
         } footer: {
-            Text("Instant ink fills the gap between the computer's line and the Pencil tip in the brush's colour, and disappears as the real line arrives. Predict on the computer sends guesses to the drawing app; they cannot be taken back, so fast turns may overshoot.")
+            Text("The pointer comes back when you move the mouse or trackpad. Some apps, such as Clip Studio Paint, draw a brush cursor of their own; turn that off in the app. Instant ink fills the gap between the computer's line and the Pencil tip in the brush's colour, and disappears as the real line arrives. Predict on the computer sends guesses to the drawing app; they cannot be taken back, so fast turns may overshoot.")
         }
     }
 

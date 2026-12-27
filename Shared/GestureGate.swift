@@ -26,6 +26,16 @@ struct GestureGate {
         return .changed(value - last)
     }
 
+    /// Open without waiting: the fingers already zoom or turn, so the other
+    /// half of the movement is meant too. It starts from `value`, not a jump.
+    /// True when this opened it.
+    mutating func join(at value: Double) -> Bool {
+        guard !isOpen else { return false }
+        isOpen = true
+        last = value
+        return true
+    }
+
     /// True when it had opened, so there is something to end.
     mutating func close() -> Bool {
         defer { isOpen = false; last = 0 }

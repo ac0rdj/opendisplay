@@ -20,6 +20,16 @@ final class PenModelTests: XCTestCase {
         return (g, now, Double(100 + (steps - 1) * 4))
     }
 
+    func testJoiningStartsFromWhereTheFingersAre() {
+        var gate = GestureGate(threshold: 0.05)
+        XCTAssertEqual(gate.update(0.02), .waiting)
+        XCTAssertTrue(gate.join(at: 0.02))
+        XCTAssertFalse(gate.join(at: 0.03), "already open")
+        guard case .changed(let step) = gate.update(0.03) else { return XCTFail("still waiting") }
+        XCTAssertEqual(step, 0.01, accuracy: 1e-9, "no jump")
+        XCTAssertTrue(gate.close())
+    }
+
     func testFillsTheGapInTheBrushesOwnColourAndWidth() throws {
         let (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
         let ink = try XCTUnwrap(g.ink(at: now, tip: CGPoint(x: tip + 6, y: 50)))

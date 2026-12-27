@@ -9,7 +9,7 @@ final class TwoFingerTransform: UIGestureRecognizer {
     /// Radians turned since the fingers landed, clockwise on the glass.
     private(set) var rotation = 0.0
     /// Zoom or turn that starts the gesture; less is left to pan and tap.
-    var startLogScale = 0.03, startRotation = Double.pi / 180 * 4
+    var startLogScale = 0.02, startRotation = Double.pi / 180 * 3
 
     private var fingers: [UITouch] = []
     private var distance = 0.0, angle = 0.0

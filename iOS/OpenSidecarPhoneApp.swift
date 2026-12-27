@@ -1013,6 +1013,8 @@ struct VideoLayerView: UIViewRepresentable {
         /// Ink the computer has not sent back yet (Metal path only).
         var pencilOverlay: PencilOverlay?
         private var lastPenTime = -1.0
+        /// Hides the pointer while the pen draws.
+        private var veil = PointerVeil()
 
         /// The pen is where the pointer is: draw the pointer there at once
         /// instead of waiting for the computer to send its position back.
@@ -1021,6 +1023,9 @@ struct VideoLayerView: UIViewRepresentable {
             if phase != "hover" {
                 pencilOverlay?.pen(phase, x: x, y: y, pressure: pressure, time: time,
                                    inks: receiver?.allowsInstantInk != false)
+                veil.penTouched(at: CACurrentMediaTime())
+            } else {
+                veil.penHovered()
             }
             placeCursor(x: x, y: y, visible: true)
             lastPenTime = CACurrentMediaTime()
@@ -1204,8 +1209,15 @@ struct VideoLayerView: UIViewRepresentable {
         /// The computer's idea of where the pointer is. It trails the pen, so
         /// it counts again only once the pen has been gone for a moment.
         func moveCursor(x: Double, y: Double, visible: Bool) {
-            guard CACurrentMediaTime() - lastPenTime > 0.25 else { return }
+            let now = CACurrentMediaTime()
+            if visible { veil.reported(x: x, y: y, at: now) }
+            guard now - lastPenTime > 0.25 else { return }
             placeCursor(x: x, y: y, visible: visible)
+        }
+
+        private var showsCursor: Bool {
+            cursorVisible && cursorLayer.contents != nil
+                && !(veil.isHiding && PencilSettings.isOn(PencilSettings.hidePointerKey))
         }
 
         private func placeCursor(x: Double, y: Double, visible: Bool) {
@@ -1213,7 +1225,7 @@ struct VideoLayerView: UIViewRepresentable {
             cursorVisible = visible
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            cursorLayer.isHidden = !visible || cursorLayer.contents == nil
+            cursorLayer.isHidden = !showsCursor
             updateCursorLayout()
             CATransaction.commit()
         }
@@ -1224,7 +1236,7 @@ struct VideoLayerView: UIViewRepresentable {
             cursorLayer.contents = image
             cursorLayer.anchorPoint = anchor
             cursorNormSize = normSize
-            cursorLayer.isHidden = !cursorVisible
+            cursorLayer.isHidden = !showsCursor
             updateCursorLayout()
             CATransaction.commit()
         }
@@ -1267,6 +1279,7 @@ struct VideoLayerView: UIViewRepresentable {
         private var scrollStarted = false
 
         @objc func didTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+            veil.noteTouch(at: CACurrentMediaTime())
             guard let video = receiver?.videoSize, video != .zero else { return }
             let scale = (videoRect()?.width ?? bounds.width) / video.width
             switch recognizer.state {
@@ -1411,9 +1424,9 @@ struct VideoLayerView: UIViewRepresentable {
         }
         let pinchRotateDelegate = PinchRotateDelegate()
 
-        /// 4° of turn, 3% of zoom: less is the wobble of a pan.
-        private var rotateGate = GestureGate(threshold: .pi / 180 * 4)
-        private var pinchGate = GestureGate(threshold: 0.03)
+        /// 3° of turn, 2% of zoom: less is the wobble of a pan.
+        private var rotateGate = GestureGate(threshold: .pi / 180 * 3)
+        private var pinchGate = GestureGate(threshold: 0.02)
         /// This two-finger gesture zoomed or turned, so lifting it is not a flick.
         private var gestureTransformed = false
 
@@ -1430,8 +1443,21 @@ struct VideoLayerView: UIViewRepresentable {
         private static func macDegrees(_ radians: Double) -> Double { -radians * 180 / .pi }
 
         @objc func didTransform(_ recognizer: TwoFingerTransform) {
+            veil.noteTouch(at: CACurrentMediaTime())
             if receiver?.macSupportsMagnify == true { zoom(recognizer.logScale, recognizer) }
             if receiver?.macSupportsRotate == true { turn(recognizer.rotation, recognizer) }
+            joinGates(recognizer)
+        }
+
+        /// Once two fingers zoom or turn, they do both, as in an iPad app.
+        private func joinGates(_ recognizer: TwoFingerTransform) {
+            guard recognizer.state == .began || recognizer.state == .changed,
+                  receiver?.macSupportsMagnify == true, receiver?.macSupportsRotate == true else { return }
+            if pinchGate.isOpen, rotateGate.join(at: recognizer.rotation) {
+                receiver?.sendRotate(phase: "began", rotation: 0)
+            } else if rotateGate.isOpen, pinchGate.join(at: recognizer.logScale) {
+                receiver?.sendMagnify(phase: "began", magnification: 0)
+            }
         }
 
         @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) { turn(Double(recognizer.rotation), recognizer) }
@@ -1981,6 +2007,7 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         private func routeTouches(_ phase: String, _ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {
+            if touches.contains(where: { $0.type == .direct }) { veil.noteTouch(at: CACurrentMediaTime()) }
             if phase == "began" {
                 noteResting(touches)
                 if touches.contains(where: { isPencil($0) }) { dropPassthrough() }

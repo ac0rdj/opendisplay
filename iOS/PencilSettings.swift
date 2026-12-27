@@ -46,6 +46,7 @@ enum PencilSettings {
     static let threeFingerTapKey = "threeFingerTap"
     static let instantInkKey = "instantInk"
     static let fastInputKey = "fastPencilInput"
+    static let hidePointerKey = "hidePointerWhileDrawing"
     static let hapticsKey = "pencilHaptics"
     static let stripKey = "showKeyStrip"
     static let fingersNavigateKey = "fingersOnlyNavigate"
@@ -58,6 +59,7 @@ enum PencilSettings {
             threeFingerTapKey: HostAction.redo.rawValue,
             instantInkKey: true,
             fastInputKey: true,
+            hidePointerKey: true,
             hapticsKey: true,
             stripKey: true,
             fingersNavigateKey: true,
