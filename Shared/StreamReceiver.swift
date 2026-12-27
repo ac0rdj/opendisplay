@@ -347,6 +347,7 @@ final class StreamReceiver: ObservableObject {
 
     /// Pencil-to-glass latency probe (debug only, `-pencilProbe`). Off = inert.
     let pencilProbe = PencilProbeTracker()
+    private var probeTiles = PencilProbeTiles()
 
     /// Called by the renderer's presented handler: maps the CACurrentMediaTime-
     /// based glass timestamp into wall-clock ms and computes true photon e2e.
@@ -1759,6 +1760,7 @@ final class StreamReceiver: ObservableObject {
             return
         }
         guard hasPicture else { return requestKeyframeIfNeeded() }
+        if pencilProbe.isOn { pencilProbe.noteDecoded(id: probeTiles.apply(update), captureMs: update.captureMs) }
         sink(update)
         guard !update.refinement else { return }
         decodeWindow.append(nowMs - started)
@@ -2136,6 +2138,7 @@ final class StreamReceiver: ObservableObject {
                 if self.pencilProbe.isOn {
                     self.pencilProbe.noteDecoded(id: PencilProbe.readID(from: imageBuffer),
                                                  captureMs: captureMs)
+                    self.probeTiles.reset(to: imageBuffer)
                 }
                 self.onDecodedFrame?(imageBuffer, captureMs)
                 self.hasPicture = true

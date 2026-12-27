@@ -77,6 +77,11 @@ final class MetalVideoRenderer {
     /// newer ones had already replaced. `-metalLatestAfterWait NO` restores
     /// the old order for comparison.
     private let latestAfterWait = UserDefaults.standard.object(forKey: "metalLatestAfterWait") as? Bool ?? true
+    /// Direct mode: keep the queue in front of the glass short. `renderQueue`
+    /// only. `-metalDrainQueue NO` turns it off for comparison.
+    private let drainsQueue = UserDefaults.standard.object(forKey: "metalDrainQueue") as? Bool ?? true
+    private var queue = PresentQueue()
+    private var spareDrawable: CAMetalDrawable?
     private var linkDriver: AnyObject?      // MetalDisplayLinkDriver (iOS 17)
     private var updateLink: AnyObject?      // UIUpdateLink (iOS 18)
     private var loggedLowLatency = false
@@ -316,8 +321,22 @@ final class MetalVideoRenderer {
         guard let buffer = next ?? shown?.buffer else { _ = takePending(); return }
         fitDrawable(to: buffer)
         let waitStarted = CACurrentMediaTime()
-        let drawable = metalLayer.nextDrawable()
+        let drawable = spareDrawable ?? metalLayer.nextDrawable()
+        spareDrawable = nil
         let gotDrawable = CACurrentMediaTime()
+        if let drawable, drainsQueue, queue.shouldSkip(waited: gotDrawable - waitStarted, now: gotDrawable) {
+            spareDrawable = drawable
+            // The next frame draws this one's tiles too, the moment it comes.
+            lock.lock()
+            drainQueued = false
+            lock.unlock()
+            // None came: then this frame goes out on its own.
+            renderQueue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+                guard let self, self.spareDrawable != nil else { return }
+                self.drain()
+            }
+            return
+        }
         let work = takePending()
         guard let drawable else { putBack(work); return }
         draw(work, linkDrawable: drawable, waitStarted: waitStarted, gotDrawableAt: gotDrawable)
