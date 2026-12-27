@@ -211,6 +211,7 @@ targets:
       - Shared/GestureGate.swift
       - Shared/TwoFingerFilter.swift
       - Shared/PenCurve.swift
+      - Shared/PenForce.swift
       - Shared/HostAction.swift
       - Shared/PenLane.swift
       - Shared/LinkTest.swift
