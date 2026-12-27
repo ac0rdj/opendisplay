@@ -16,8 +16,9 @@ const TAP: Duration = Duration::from_millis(400);
 /// rarely lift at once.
 const STAYS: Duration = Duration::from_millis(120);
 /// Spread, as a natural logarithm, that starts a zoom: fingers that only pan
-/// do not keep their distance.
-const SPREADS: f64 = 0.03;
+/// do not keep their distance. Recorded pans stay under it at first, and a
+/// pinch that is meant passes it within a tenth of a second.
+const SPREADS: f64 = 0.06;
 /// The least height to zoom with.
 const REACH: f64 = 150.0;
 
@@ -355,7 +356,7 @@ mod tests {
             // Twice the distance, while the hand travels 200 px.
             let (c, r) = (400.0 + f64::from(i) * 2.0, 100.0 + f64::from(i));
             let now = h.at(&[(1, c - r, 300.0), (2, c + r, 300.0)]);
-            if i > 6 {
+            if i > 8 {
                 assert!(now.contains(&Do::Shift(true)), "{i}: {now:?}");
                 assert!(now.contains(&Do::Control(true)), "{i}: {now:?}");
             }
@@ -364,7 +365,7 @@ mod tests {
         all.extend(h.at(&[]));
         let ((x, _), distance) = view(&all);
         assert!((185..=195).contains(&x), "panned {x} of 200 px");
-        assert!((0.48..0.53).contains(&distance), "{distance}");
+        assert!((0.48..0.55).contains(&distance), "{distance}");
     }
 
     #[test]
