@@ -229,6 +229,8 @@ pub struct Rx {
     wire: opendisplay_proto::Deframer,
     /// The `strip` messages, which no receiver here acts on.
     pub strips: Vec<serde_json::Value>,
+    /// This PC's clock in the `pong` messages.
+    pub pongs: Vec<f64>,
 }
 
 impl Rx {
@@ -256,6 +258,7 @@ impl Rx {
             received: 0,
             wire: opendisplay_proto::Deframer::for_receiver(),
             strips: Vec::new(),
+            pongs: Vec::new(),
         };
         let a = rx.session.handle(rx.now(), ReceiverEvent::Connected);
         rx.apply(a);
@@ -291,10 +294,12 @@ impl Rx {
                     self.received += n;
                     self.wire.push(&buf[..n]);
                     while let Ok(Some(frame)) = self.wire.next_frame() {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&frame)
-                            && v["type"] == "strip"
-                        {
-                            self.strips.push(v);
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&frame) {
+                            match v["type"].as_str() {
+                                Some("strip") => self.strips.push(v),
+                                Some("pong") => self.pongs.extend(v["mt"].as_f64()),
+                                _ => {}
+                            }
                         }
                     }
                     let a = self
@@ -600,6 +605,26 @@ fn a_capture_without_any_image_ends_the_session() {
     assert!(rx.closed, "not left connected with no picture");
     assert_eq!(rx.frames(), 0);
     assert!(sender.saw(|s| matches!(s, Status::NoScreen(why) if why.contains("no image"))));
+}
+
+#[test]
+fn a_pong_tells_the_time_it_was_sent() {
+    let (l, addr) = listen();
+    let sender = Sender::start(at(addr));
+    let mut rx = Rx::accept(&l, hello("A"), Duration::from_secs(3)).expect("a dial");
+    rx.pump(400);
+    for _ in 0..5 {
+        rx.pongs.clear();
+        let asked = super::wall_ms();
+        rx.send(&ControlMessage::Ping(opendisplay_proto::control::Ping {
+            t: Some(asked),
+            ..Default::default()
+        }));
+        rx.pump(60);
+        let told = *rx.pongs.last().expect("a pong");
+        assert!(told >= asked, "{} ms before the question", asked - told);
+    }
+    sender.finish().unwrap();
 }
 
 #[test]

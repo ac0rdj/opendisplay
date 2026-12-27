@@ -7,13 +7,16 @@
 //! say <words>            pause <ms>             park <x> <y>   (desktop pixels)
 //! tap <x> <y>            drag <x> <y> <dx> <dy>                (one finger)
 //! pan <x> <y> <dx> <dy>  pinch <x> <y> <from> <to>  twist <x> <y> <degrees>
+//! hand <x> <y> <dx> <dy> <from> <to> <degrees> ...  (all three at once; more
+//!                        groups of dx dy to degrees go on without lifting)
 //! stroke <x> <y> <x> <y> [eraser] [ramp]                        (pressure 0 to 1)
 //! key <action> [tap|down|up]                                   (PROTOCOL.md 6.13)
+//! replay <file>          (recorded `touches`, a line each: {"t": microseconds, "m": message})
 //! ```
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use od_windows_sender::console;
@@ -39,6 +42,9 @@ pub struct Args {
     display: String,
     #[arg(long, default_value_t = 60)]
     mbps: u32,
+    /// Seconds without mouse or keyboard before it starts.
+    #[arg(long, default_value_t = 60)]
+    still: u64,
 }
 
 /// Somebody touched the mouse or keyboard.
@@ -165,7 +171,7 @@ impl Player {
         Ok(())
     }
 
-    /// Half a second of fingers; `at` gives them for 0 to 1.
+    /// A second and a half of fingers; `at` gives them for 0 to 1.
     fn fingers(&self, at: impl Fn(f64) -> Vec<(f64, f64)>) -> Result<()> {
         let points = |t: f64| -> Vec<_> {
             at(t)
@@ -178,19 +184,74 @@ impl Player {
                 .collect()
         };
         self.remote.send_touches("began", &points(0.0))?;
-        for i in 1..=60 {
-            std::thread::sleep(Duration::from_millis(8));
+        for i in 1..=90 {
+            std::thread::sleep(Duration::from_micros(16_600));
             self.remote
-                .send_touches("moved", &points(f64::from(i) / 60.0))?;
+                .send_touches("moved", &points(f64::from(i) / 90.0))?;
         }
         std::thread::sleep(Duration::from_millis(30));
         self.remote.send_touches("ended", &[])
     }
 
+    /// Play a recording at its own pace, and say how evenly the picture moved
+    /// while two fingers did.
+    fn replay(&self, file: &str) -> Result<()> {
+        let text = std::fs::read_to_string(file)?;
+        let mut start = None;
+        let (mut since, mut last) = (None, Instant::now());
+        self.remote.shown().restart();
+        let mut spans = Vec::new();
+        for line in text.lines() {
+            let line: serde_json::Value = serde_json::from_str(line)?;
+            let at = Duration::from_micros(line["t"].as_u64().context("no t")?);
+            let (begin, first) = *start.get_or_insert((Instant::now(), at));
+            alone()?;
+            let due = begin + (at - first);
+            while Instant::now() < due {
+                std::thread::sleep(Duration::from_micros(300));
+            }
+            self.remote.send_raw(&line["m"])?;
+            let two = line["m"]["points"].as_array().is_some_and(|p| p.len() == 2);
+            // A finger that rests sends nothing: not a gap in the picture.
+            if let Some(from) = since.filter(|_| !two || last.elapsed().as_millis() > 25) {
+                spans.push((from, last));
+                since = None;
+            }
+            if two {
+                since.get_or_insert(Instant::now());
+                last = Instant::now();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let changes = std::mem::take(&mut self.remote.shown().changes);
+        let mut gaps = Vec::new();
+        for (from, to) in spans.iter().filter(|(a, b)| (*b - *a).as_millis() > 200) {
+            let lead = Duration::from_millis(60);
+            let on: Vec<_> = changes
+                .iter()
+                .filter(|c| **c > *from + lead && **c < *to)
+                .collect();
+            gaps.extend(on.windows(2).map(|w| (*w[1] - *w[0]).as_secs_f64() * 1e3));
+        }
+        gaps.sort_by(f64::total_cmp);
+        ensure!(!gaps.is_empty(), "nothing moved");
+        let at = |q: f64| gaps[(gaps.len() as f64 * q) as usize % gaps.len()];
+        let late = gaps.iter().filter(|g| **g > 25.0).count();
+        println!(
+            "picture: {:.1} a second, gaps 50% {:.1} 95% {:.1} 99% {:.1} ms, {:.1}% over 25 ms",
+            1e3 * gaps.len() as f64 / gaps.iter().sum::<f64>(),
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            100.0 * late as f64 / gaps.len() as f64
+        );
+        Ok(())
+    }
+
     fn step(&self, line: &str) -> Result<()> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let n: Vec<f64> = words[1..].iter().filter_map(|w| w.parse().ok()).collect();
-        if !matches!(words[0], "say" | "pause" | "park" | "key") {
+        if !matches!(words[0], "say" | "pause" | "park" | "key" | "replay") {
             for at in n.chunks_exact(2).take(1) {
                 self.aim(at[0], at[1])?;
             }
@@ -221,6 +282,24 @@ impl Player {
                     (x + 100.0 * c, y + 100.0 * s),
                 ]
             })?,
+            ("hand", &[x, y, dx, dy, from, to, degrees, ref more @ ..]) => {
+                let mut legs = vec![[dx, dy, to, degrees]];
+                legs.extend(more.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]));
+                self.fingers(|t| {
+                    let at = t * legs.len() as f64;
+                    let (mut x, mut y, mut wide, mut turn) = (x, y, from, 0.0);
+                    for (i, [dx, dy, to, degrees]) in legs.iter().enumerate() {
+                        let part = (at - i as f64).clamp(0.0, 1.0);
+                        x += dx * part;
+                        y += dy * part;
+                        wide += (to - wide) * part;
+                        turn += degrees * part;
+                    }
+                    let (s, c) = turn.to_radians().sin_cos();
+                    let (a, b) = (wide / 2.0 * c, wide / 2.0 * s);
+                    vec![(x - a, y - b), (x + a, y + b)]
+                })?
+            }
             ("stroke", &[x0, y0, x1, y1]) => {
                 let tool = words.contains(&"eraser").then_some("eraser");
                 let ramp = words.contains(&"ramp");
@@ -240,6 +319,7 @@ impl Player {
                 }
                 send(PencilPhase::Up, 1.0)?;
             }
+            ("replay", _) if words.len() > 1 => self.replay(words[1])?,
             ("key", _) if words.len() > 1 => {
                 let front = owner(unsafe { GetForegroundWindow() });
                 ensure!(front == self.pid, "another app is in front; stopped");
@@ -255,7 +335,7 @@ impl Player {
 pub fn run(args: &Args) -> Result<()> {
     let steps = std::fs::read_to_string(&args.file)?;
     let (screen, source) = desktop::screen(&args.display)?;
-    desktop::quiet(10)?;
+    desktop::quiet(10, Duration::from_secs(args.still))?;
     watch()?;
     order(args.pid, true)?;
     let _raised = Raised(args.pid);

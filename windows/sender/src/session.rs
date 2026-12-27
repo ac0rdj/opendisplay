@@ -1202,8 +1202,11 @@ fn connection(
             Some(i) if i.held() => timeout.min(HOLD_POLL),
             _ => timeout,
         };
+        let event = rx.recv_timeout(timeout);
+        // Read after the wait: the receiver sets its clock by the pong, and
+        // would take all of the wait for latency.
         let now = clock.now();
-        pending = match rx.recv_timeout(timeout) {
+        pending = match event {
             Ok(Event::Bytes(b)) => session.handle(now, SenderEvent::Bytes(&b)),
             Ok(Event::Display { plan, result }) => {
                 if let Some(h) = display_job.take() {

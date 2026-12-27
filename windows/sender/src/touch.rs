@@ -105,6 +105,9 @@ impl Fingers {
     }
 }
 
+/// The device belongs to the process, not to a thread.
+unsafe impl Send for Fingers {}
+
 impl Drop for Fingers {
     fn drop(&mut self) {
         self.release();
