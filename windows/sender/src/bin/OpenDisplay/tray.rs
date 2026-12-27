@@ -1507,7 +1507,9 @@ fn set_autostart(on: bool) {
 }
 
 /// Stop streaming (taking the virtual monitors down), remove the icon, exit.
-pub(crate) fn quit() {
+/// `why` goes to the log: without this line the app was ended from outside.
+pub(crate) fn quit(why: &str) {
+    tracing::info!("quitting: {why}");
     let control = with_ui(|ui| {
         for (_, s) in &mut ui.runs {
             *s = TrayStatus::Status(Status::Stopped);
@@ -1575,7 +1577,7 @@ fn run_command(id: usize) {
         return;
     }
     match with_ui(|ui| ui.command(id)) {
-        Some(Action::Quit) => quit(),
+        Some(Action::Quit) => quit("chosen in the menu"),
         Some(Action::OpenWindow) => window::open(),
         _ => {}
     }
@@ -1638,7 +1640,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         // `taskkill` without /F, uninstallers: quit cleanly like the menu item.
         WM_CLOSE => {
-            quit();
+            quit("another program asked");
             Some(LRESULT(0))
         }
         // Charger plugged in/out or energy saver toggled: follow it in
@@ -1670,7 +1672,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_QUERYENDSESSION => Some(LRESULT(1)),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                quit();
+                quit("Windows signs out or shuts down");
             }
             Some(LRESULT(0))
         }
@@ -1749,6 +1751,10 @@ pub fn main() {
     let settings = Settings::load();
     LOG_ON.store(settings.log_file, Ordering::Relaxed);
     tracing::info!("{NAME_VERSION} starting");
+    std::panic::set_hook(Box::new(|p| {
+        let thread = std::thread::current();
+        tracing::error!("panic in {}: {p}", thread.name().unwrap_or("a thread"));
+    }));
 
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();

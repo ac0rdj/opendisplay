@@ -2,7 +2,6 @@
 //! monitor's rectangle. Touch drives the mouse (as the Mac sender does),
 //! scroll drives the wheel, Pencil is a synthetic pen with pressure and tilt.
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use opendisplay_proto::control::{Pencil, PencilPhase, Proximity, Scroll, Touch, TouchPhase};
@@ -15,16 +14,16 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE,
-    PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
+    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::front;
-use crate::keys::{self, Keys};
+use crate::hand::Hand;
+use crate::keys::Keys;
 use crate::monitor::Rect;
-use crate::navigate::{Do, Navigator};
-use crate::touch::{self, Fingers};
+use crate::touch;
 
 /// Holds Control for the eraser (`Profile::erases_with_control`).
 const ERASER: &str = "the eraser";
@@ -46,10 +45,47 @@ pub struct Injector {
     /// Which end the pen shows. It only changes with the pen up.
     eraser: bool,
     keys: Keys,
-    fingers: Fingers,
-    /// The fingers instead, over an app that wants a mouse.
-    navigator: Navigator,
+    hand: Hand,
     wheel_acc: (f64, f64),
+}
+
+/// Put the pointer on a pixel, in line with the buttons that follow.
+/// `SetCursorPos` is not: Blender heard of the button first, and took a
+/// drag to start where the pointer had been before.
+pub fn point(x: i32, y: i32) {
+    let screen = |i| unsafe { GetSystemMetrics(i) };
+    let scaled = |v: i32, start, size| {
+        // Windows rounds down on the way back.
+        let size = i64::from(screen(size)).max(1);
+        ((i64::from(v - screen(start)) * 65536 + size - 1) / size) as i32
+    };
+    mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        scaled(x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
+        scaled(y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN),
+        0,
+    );
+}
+
+pub fn buttons(flags: MOUSE_EVENT_FLAGS, data: i32) {
+    mouse(flags, 0, 0, data);
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
 }
 
 impl Injector {
@@ -65,14 +101,14 @@ impl Injector {
             mouse_down: false,
             eraser: false,
             keys: Keys::default(),
-            fingers: Fingers::default(),
-            navigator: Navigator::default(),
+            hand: Hand::new(rect),
             wheel_acc: (0.0, 0.0),
         }
     }
 
     pub fn set_rect(&mut self, rect: Rect) {
         self.rect = rect;
+        self.hand.set_rect(rect);
     }
 
     fn to_screen(&self, x: f64, y: f64) -> POINT {
@@ -84,55 +120,16 @@ impl Injector {
         }
     }
 
-    /// Put the pointer on a pixel, in line with the buttons that follow.
-    /// `SetCursorPos` is not: Blender heard of the button first, and took a
-    /// drag to start where the pointer had been before.
-    fn point(x: i32, y: i32) {
-        let screen = |i| unsafe { GetSystemMetrics(i) };
-        let scaled = |v: i32, start, size| {
-            // Windows rounds down on the way back.
-            let size = i64::from(screen(size)).max(1);
-            ((i64::from(v - screen(start)) * 65536 + size - 1) / size) as i32
-        };
-        Self::mouse(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            scaled(x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
-            scaled(y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN),
-            0,
-        );
-    }
-
-    fn buttons(flags: MOUSE_EVENT_FLAGS, data: i32) {
-        Self::mouse(flags, 0, 0, data);
-    }
-
-    fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: data as u32,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-    }
-
     pub fn touch(&mut self, t: &Touch) {
         let p = self.to_screen(t.x, t.y);
-        Self::point(p.x, p.y);
+        point(p.x, p.y);
         match t.phase {
             TouchPhase::Began if !self.mouse_down => {
-                Self::buttons(MOUSEEVENTF_LEFTDOWN, 0);
+                buttons(MOUSEEVENTF_LEFTDOWN, 0);
                 self.mouse_down = true;
             }
             TouchPhase::Ended | TouchPhase::Cancelled if self.mouse_down => {
-                Self::buttons(MOUSEEVENTF_LEFTUP, 0);
+                buttons(MOUSEEVENTF_LEFTUP, 0);
                 self.mouse_down = false;
             }
             _ => {}
@@ -147,12 +144,12 @@ impl Injector {
         let v = self.wheel_acc.1.trunc();
         if v != 0.0 {
             self.wheel_acc.1 -= v;
-            Self::buttons(MOUSEEVENTF_WHEEL, v as i32);
+            buttons(MOUSEEVENTF_WHEEL, v as i32);
         }
         let h = self.wheel_acc.0.trunc();
         if h != 0.0 {
             self.wheel_acc.0 -= h;
-            Self::buttons(MOUSEEVENTF_HWHEEL, h as i32);
+            buttons(MOUSEEVENTF_HWHEEL, h as i32);
         }
     }
 
@@ -225,51 +222,10 @@ impl Injector {
         }
     }
 
-    /// Fingers (`touches`) as real touch contacts, or as a mouse where the
-    /// app under them needs that. Settled when the first one lands.
+    /// Fingers (`touches`), see `hand`.
     pub fn touches(&mut self, raw: &serde_json::Value) {
-        let now: BTreeMap<u32, POINT> = touch::points(raw)
-            .into_iter()
-            .map(|(id, (x, y))| (id, self.to_screen(x, y)))
-            .collect();
-        let lands = !self.fingers.held()
-            && now
-                .values()
-                .next()
-                .is_some_and(|p| front::profile_at(p.x, p.y).navigates);
-        if lands || !self.navigator.is_idle() {
-            let down = now
-                .iter()
-                .map(|(id, p)| (*id, (f64::from(p.x), f64::from(p.y))))
-                .collect();
-            let todo = self.navigator.update(&down, Instant::now());
-            return self.navigate(todo);
-        }
-        let cancelled = raw.get("phase").and_then(|p| p.as_str()) == Some("cancelled");
-        self.fingers.update(now, cancelled);
-    }
-
-    fn navigate(&mut self, todo: Vec<Do>) {
-        for step in todo {
-            match step {
-                Do::To((x, y)) => Self::point(x.round() as i32, y.round() as i32),
-                Do::By((x, y)) => {
-                    let mut at = POINT::default();
-                    if unsafe { GetCursorPos(&mut at) }.is_ok() {
-                        Self::point(at.x + x.round() as i32, at.y + y.round() as i32);
-                    }
-                }
-                Do::Middle(true) => Self::buttons(MOUSEEVENTF_MIDDLEDOWN, 0),
-                Do::Middle(false) => Self::buttons(MOUSEEVENTF_MIDDLEUP, 0),
-                Do::Shift(on) if !self.keys.holds(VK_SHIFT) => keys::send(VK_SHIFT.0, on),
-                Do::Shift(_) => {}
-                Do::Wheel(notches) => Self::buttons(MOUSEEVENTF_WHEEL, notches * 120),
-                Do::Click => {
-                    Self::buttons(MOUSEEVENTF_LEFTDOWN, 0);
-                    Self::buttons(MOUSEEVENTF_LEFTUP, 0);
-                }
-            }
-        }
+        let held = (self.keys.holds(VK_SHIFT), self.keys.holds(VK_CONTROL));
+        self.hand.touches(raw, held);
     }
 
     /// A key or button from the iPad's gestures and key strip (`action`).
@@ -277,8 +233,8 @@ impl Injector {
         let text = |key: &str| raw.get(key).and_then(|v| v.as_str()).unwrap_or("");
         match (text("action"), text("phase")) {
             ("rightClick", "tap" | "down") => {
-                Self::buttons(MOUSEEVENTF_RIGHTDOWN, 0);
-                Self::buttons(MOUSEEVENTF_RIGHTUP, 0);
+                buttons(MOUSEEVENTF_RIGHTDOWN, 0);
+                buttons(MOUSEEVENTF_RIGHTUP, 0);
             }
             (name, phase) => self.keys.action(name, phase, front::profile()),
         }
@@ -302,8 +258,7 @@ impl Injector {
         let (flags, pressure) = match p.phase {
             PencilPhase::Down => {
                 // The hand rests on the glass while the pen works.
-                let stop = self.navigator.cancel();
-                self.navigate(stop);
+                self.hand.rest();
                 // An iPad without hover jumps from stroke to stroke. Blender
                 // begins a stroke where the last move left the pointer, and
                 // would join the two.
@@ -370,12 +325,11 @@ impl Injector {
 
     /// Whether `repeat` has something to keep down.
     pub fn held(&self) -> bool {
-        self.pen_held.is_some() || self.fingers.held()
+        self.pen_held.is_some()
     }
 
-    /// Keep a pen and fingers that hold still down (`touch::REPEAT`).
+    /// Keep a pen that holds still down (`touch::REPEAT`).
     pub fn repeat(&mut self) {
-        self.fingers.repeat();
         if let (Some(pen), Some((info, at))) = (self.pen, &mut self.pen_held)
             && at.elapsed() >= touch::REPEAT
         {
@@ -389,12 +343,9 @@ impl Injector {
     /// Release anything held when the session ends.
     pub fn release(&mut self) {
         self.keys.release();
-        self.fingers.release();
-        let stop = self.navigator.cancel();
-        self.navigate(stop);
-        self.navigator = Navigator::default();
+        self.hand.release();
         if self.mouse_down {
-            Self::buttons(MOUSEEVENTF_LEFTUP, 0);
+            buttons(MOUSEEVENTF_LEFTUP, 0);
             self.mouse_down = false;
         }
         if self.pen_down {

@@ -843,7 +843,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                         open_path(dir);
                     }
                 }
-                IDC_QUIT => quit(),
+                IDC_QUIT => quit("chosen in the window"),
                 id if (IDC_SIZE..IDC_SIZE + MAX_ROWS).contains(&id) => {
                     choose_size(hwnd, id - IDC_SIZE)
                 }
@@ -869,7 +869,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         // `taskkill` without /F, uninstallers: quit cleanly like the menu item.
         WM_CLOSE => {
-            quit();
+            quit("another program asked");
             Some(LRESULT(0))
         }
         WM_DPICHANGED => {

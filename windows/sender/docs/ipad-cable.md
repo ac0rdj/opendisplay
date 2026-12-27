@@ -28,3 +28,9 @@ draws. The change works at once, without a restart.
 Tried with 1.11.6 on Tablet PC: line width follows pressure and the eraser
 erases. Tried on Wintab: two fingers pan, zoom and turn the canvas, and undo and
 redo work. One finger draws there.
+
+A gesture can pan, zoom and turn at once and change halfway. Measured with
+replayed fingers and a small canvas on a 60 Hz monitor: a pan draws 60 new
+pictures a second, a turn about 50, a zoom about 30, with the app's main
+thread mostly waiting. That is the app: OpenDisplay sent every picture that
+changed. Near 66.7 % and 100 % the zoom sticks.

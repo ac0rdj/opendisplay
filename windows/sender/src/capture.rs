@@ -9,6 +9,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+use crate::monitor::Rect;
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -115,6 +117,22 @@ fn find_output(device_name: &str) -> Result<(IDXGIAdapter1, IDXGIOutput)> {
             "no DXGI output {device_name} (outputs: {})",
             seen.join(", ")
         )
+    }
+}
+
+/// The output that shows this part of the desktop.
+pub fn output_at(rect: &Rect) -> Option<IDXGIOutput> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..)
+            .map_while(|a| factory.EnumAdapters1(a).ok())
+            .flat_map(|adapter| (0..).map_while(move |o| adapter.EnumOutputs(o).ok()))
+            .find(|output| {
+                output.GetDesc().is_ok_and(|d| {
+                    let at = d.DesktopCoordinates;
+                    (at.left, at.top) == (rect.left, rect.top)
+                })
+            })
     }
 }
 

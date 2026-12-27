@@ -32,6 +32,8 @@ pub struct Shown {
     pub bytes: u64,
     /// Capture to decoded picture, in ms; both clocks are this PC's.
     pub ages: Vec<f64>,
+    /// When the picture changed.
+    pub changes: Vec<Instant>,
     watched: Vec<(usize, usize, usize)>,
     /// Watched spots that turned dark, and when.
     pub inked: Vec<(usize, Instant)>,
@@ -68,6 +70,7 @@ impl Shown {
     /// The picture changed at `at`.
     fn changed(&mut self, at: Instant, captured: Option<f64>) {
         if let Some(captured) = captured {
+            self.changes.push(at);
             self.ages
                 .push(wall_ms() - at.elapsed().as_secs_f64() * 1e3 - captured);
         }
@@ -171,6 +174,11 @@ impl Remote {
             .map(|(id, x, y)| serde_json::json!({"id": id, "x": x, "y": y}))
             .collect();
         let message = serde_json::json!({"type": "touches", "phase": phase, "points": points});
+        self.send_frame(&encode_frame(message.to_string().as_bytes()))
+    }
+
+    /// A `touches` message as an iPad sent it.
+    pub fn send_raw(&self, message: &serde_json::Value) -> Result<()> {
         self.send_frame(&encode_frame(message.to_string().as_bytes()))
     }
 

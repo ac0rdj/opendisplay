@@ -141,13 +141,14 @@ pub fn screen(display: &str) -> Result<(Monitor, Source)> {
     Ok((monitor::pick(display::monitors(), &source)?, source))
 }
 
-/// Wait for a minute without anyone at the PC, for so many minutes at most.
-pub fn quiet(patience: u64) -> Result<()> {
+/// Wait until nobody has been at the PC for `still`, for so many minutes at
+/// most.
+pub fn quiet(patience: u64, still: Duration) -> Result<()> {
     let patience = Instant::now() + Duration::from_secs(patience * 60);
-    if idle() < IDLE {
-        println!("waiting for a minute without mouse or keyboard");
+    if idle() < still {
+        println!("waiting for {still:?} without mouse or keyboard");
     }
-    while idle() < IDLE {
+    while idle() < still {
         if Instant::now() > patience {
             bail!("somebody is using this PC; nothing was tested");
         }
@@ -451,7 +452,7 @@ fn row(name: &str, event: &[f64], ink: &[f64], tiles: u32, video: u32) {
 
 pub fn run(args: &Args) -> Result<()> {
     let (screen, source) = screen(&args.display)?;
-    quiet(args.patience)?;
+    quiet(args.patience, IDLE)?;
     println!(
         "{} {}x{} at {} Hz, HEVC {} Mbit/s, loopback TCP; times are p50 / p90 / p99",
         screen.device_name,

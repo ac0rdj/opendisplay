@@ -59,6 +59,8 @@ pub mod driver;
 pub mod encoder;
 #[cfg(windows)]
 pub mod front;
+#[cfg(windows)]
+pub mod hand;
 pub mod hevc;
 #[cfg(windows)]
 pub mod input;
@@ -71,6 +73,7 @@ pub mod navigate;
 pub mod pause;
 #[cfg(windows)]
 pub mod pictures;
+pub mod playback;
 pub mod rate;
 pub mod redial;
 #[cfg(any(windows, test))]
