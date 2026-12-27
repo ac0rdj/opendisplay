@@ -27,8 +27,50 @@ const FRAME: Duration = Duration::from_millis(8);
 /// Blender's bar over its view, at 96 dpi.
 const TOP_BAR: f64 = 26.0;
 
+/// How the messages of a gesture of two fingers came in, for the log.
+#[derive(Default)]
+struct Arrivals {
+    /// The first and the last.
+    span: Option<(Instant, Instant)>,
+    count: u32,
+    /// Came right after the one before.
+    paired: u32,
+    timed: u32,
+    filtered: u32,
+}
+
+impl Arrivals {
+    fn note(&mut self, raw: &serde_json::Value, fingers: usize, now: Instant) {
+        if fingers == 2 {
+            let (_, last) = self.span.get_or_insert((now, now));
+            if self.count > 0 && now - *last < Duration::from_millis(3) {
+                self.paired += 1;
+            }
+            *last = now;
+            self.count += 1;
+            self.timed += u32::from(raw.get("t").is_some_and(|t| t.is_number()));
+            self.filtered += u32::from(raw.get("filtered").is_some_and(|f| f == true));
+        } else if fingers == 0 {
+            let Self {
+                span,
+                count,
+                paired,
+                timed,
+                filtered,
+            } = std::mem::take(self);
+            if let Some((first, last)) = span {
+                let ms = (last - first).as_millis();
+                tracing::info!(
+                    "two fingers: {count} messages in {ms} ms, {paired} paired, {timed} timed, {filtered} filtered"
+                );
+            }
+        }
+    }
+}
+
 struct State {
     rect: Rect,
+    arrivals: Arrivals,
     playback: Playback,
     fingers: Fingers,
     /// The fingers instead, over an app that wants a mouse.
@@ -50,6 +92,7 @@ impl Hand {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 rect,
+                arrivals: Arrivals::default(),
                 playback: Playback::default(),
                 fingers: Fingers::default(),
                 navigator: Navigator::default(),
@@ -80,6 +123,7 @@ impl Hand {
         let mut s = self.state();
         s.held = held;
         let points = touch::points(raw);
+        s.arrivals.note(raw, points.len(), Instant::now());
         if points.is_empty() && raw.get("phase").and_then(|p| p.as_str()) == Some("cancelled") {
             return s.call_off();
         }
