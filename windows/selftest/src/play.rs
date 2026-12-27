@@ -7,7 +7,7 @@
 //! say <words>            pause <ms>             park <x> <y>   (desktop pixels)
 //! tap <x> <y>            drag <x> <y> <dx> <dy>                (one finger)
 //! pan <x> <y> <dx> <dy>  pinch <x> <y> <from> <to>  twist <x> <y> <degrees>
-//! stroke <x> <y> <x> <y> [eraser]
+//! stroke <x> <y> <x> <y> [eraser] [ramp]                        (pressure 0 to 1)
 //! key <action> [tap|down|up]                                   (PROTOCOL.md 6.13)
 //! ```
 
@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use od_windows_sender::console;
+use opendisplay_proto::ControlMessage;
 use opendisplay_proto::control::PencilPhase;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -221,10 +222,15 @@ impl Player {
                 ]
             })?,
             ("stroke", &[x0, y0, x1, y1]) => {
-                let tool = words.last().copied().filter(|w| *w == "eraser");
+                let tool = words.contains(&"eraser").then_some("eraser");
+                let ramp = words.contains(&"ramp");
                 let send = |phase, t: f64| {
                     let (x, y) = self.normal((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t));
-                    self.remote.send(&desktop::pencil(phase, x, y, tool))
+                    let mut sample = desktop::pencil(phase, x, y, tool);
+                    if let (true, ControlMessage::Pencil(p)) = (ramp, &mut sample) {
+                        p.pressure = t;
+                    }
+                    self.remote.send(&sample)
                 };
                 // No hover first: most iPads have none.
                 send(PencilPhase::Down, 0.0)?;
