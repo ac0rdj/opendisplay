@@ -82,18 +82,21 @@ final class InputCaptureEngine: NSObject {
         guard maximum > 0 else { return 0 }
         let force = min(max(Double(touch.force / maximum), 0), 1)
         let pressure = curve.pressure(PenCurve.perpendicular(force: force, altitude: Double(touch.altitudeAngle)))
-        // The first samples of a stroke carry a stand-in force until the
-        // Pencil's own reading arrives by radio. Start light: a stroke that
-        // swells looks right, one that opens with a blot does not.
-        if touch.estimatedPropertiesExpectingUpdates.contains(.force), !hasRealForce {
-            return min(pressure, Self.startingPressure)
-        }
-        hasRealForce = true
-        return pressure
+        return penForce.pressure(pressure, force: force,
+                                 estimated: touch.estimatedPropertiesExpectingUpdates.contains(.force), at: touch.timestamp)
     }
 
-    private static let startingPressure = 0.08
-    private var hasRealForce = false
+    /// UIKit has the Pencil's own readings for samples it estimated.
+    func readingsArrived(_ touches: Set<UITouch>) {
+        let now = CACurrentMediaTime()
+        for touch in touches where touch.type == .pencil && !touch.estimatedPropertiesExpectingUpdates.contains(.force) {
+            penForce.readingArrived(at: now)
+            forceLog.update(touch, at: now)
+        }
+    }
+
+    private var penForce = PenForce()
+    private let forceLog = PencilForceLog()
     private var curve = PencilSettings.curve
 
     /// Barrel roll in radians: Apple Pencil Pro on iPadOS 17.5+, else 0.
@@ -156,9 +159,11 @@ final class InputCaptureEngine: NSObject {
         let starting = !ended && !activePens.contains(id)
         if starting {
             curve = PencilSettings.curve
-            hasRealForce = false
+            penForce = PenForce()
+            forceLog.begin(at: touch.timestamp)
         }
-        let pressure = ended ? 0 : self.pressure(touch)
+        let pressure = starting ? self.pressure(touch) : 0
+        if starting { forceLog.add(touch, sent: pressure) }
         let azimuth = Double(touch.azimuthAngle(in: view))
         let altitude = Double(touch.altitudeAngle)
         let roll = Self.roll(touch)
@@ -181,7 +186,9 @@ final class InputCaptureEngine: NSObject {
             let guess = event?.predictedTouches(for: touch)?.last
             for c in event?.samples(for: touch) ?? [touch] {
                 guard let cn = normalize?(c.location(in: view)) else { continue }
-                onPencil?("move", cn.x, cn.y, self.pressure(c),
+                let pressure = self.pressure(c)
+                forceLog.add(c, sent: pressure)
+                onPencil?("move", cn.x, cn.y, pressure,
                           Double(c.azimuthAngle(in: view)), Double(c.altitudeAngle),
                           Self.roll(c), wireTool, c.timestamp, false, predicts)
             }
@@ -191,7 +198,11 @@ final class InputCaptureEngine: NSObject {
             if let guess, let at = normalize?(guess.location(in: view)) { onLocalPrediction?(at.x, at.y) }
             if predicts, let p = guess,
                let pn = normalize?(p.location(in: view)) {
-                onPencil?("move", pn.x, pn.y, self.pressure(p),
+                // A guess about later must not count as time gone by.
+                let real = penForce
+                let pressure = self.pressure(p)
+                penForce = real
+                onPencil?("move", pn.x, pn.y, pressure,
                           Double(p.azimuthAngle(in: view)), Double(p.altitudeAngle),
                           Self.roll(p), wireTool, p.timestamp, true, true)
             }
@@ -199,6 +210,7 @@ final class InputCaptureEngine: NSObject {
         }
 
         defer { activePens.remove(id) }
+        forceLog.end()
         onPencil?("up", nx, ny, 0, azimuth, altitude, roll, wireTool,
                   touch.timestamp, false, predicting(alternates))
         if touch.phase == .cancelled { onStrokeCancelled?() }

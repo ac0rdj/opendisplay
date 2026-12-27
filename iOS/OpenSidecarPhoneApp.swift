@@ -2123,6 +2123,9 @@ struct VideoLayerView: UIViewRepresentable {
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
             routeTouches("moved", touches, event, ended: false)
         }
+        override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+            inputEngine.readingsArrived(touches)
+        }
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
             routeTouches("ended", touches, event, ended: true)
         }
