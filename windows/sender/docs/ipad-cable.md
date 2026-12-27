@@ -18,3 +18,10 @@ What a PC needs once before the iPad can be a pen display over USB.
 4. **Connect.** Open OpenDisplay on the iPad and run `od-sender run`.
 
 The screen's modes include the iPad Air's 2360x1640.
+
+## Clip Studio Paint
+
+Tried with 1.11.6: two fingers pan, zoom and turn the canvas, and undo and redo
+work. Every line had full width and the eraser drew, so it did not read the pen.
+Its tablet service has to be **Tablet PC**, not Wintab: File > Preferences >
+Tablet, then restart it. Not tried yet. One finger draws there.

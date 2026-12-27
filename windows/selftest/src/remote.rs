@@ -37,6 +37,8 @@ pub struct Shown {
     pub inked: Vec<(usize, Instant)>,
     pub pen_lane: bool,
     pub problem: Option<String>,
+    /// `strip` messages, as they came.
+    pub strips: Vec<String>,
 }
 
 impl Shown {
@@ -60,6 +62,7 @@ impl Shown {
         self.size = old.size;
         self.pen_lane = old.pen_lane;
         self.problem = old.problem;
+        self.strips = old.strips;
     }
 
     /// The picture changed at `at`.
@@ -168,6 +171,11 @@ impl Remote {
             .map(|(id, x, y)| serde_json::json!({"id": id, "x": x, "y": y}))
             .collect();
         let message = serde_json::json!({"type": "touches", "phase": phase, "points": points});
+        self.send_frame(&encode_frame(message.to_string().as_bytes()))
+    }
+
+    pub fn send_action(&self, action: &str, phase: &str) -> Result<()> {
+        let message = serde_json::json!({"type": "action", "action": action, "phase": phase});
         self.send_frame(&encode_frame(message.to_string().as_bytes()))
     }
 
@@ -288,6 +296,11 @@ fn serve(
                 s.video_frames += 1;
                 s.changed(at, frame.telemetry.cap);
             } else {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload)
+                    && v["type"] == "strip"
+                {
+                    shown.lock().unwrap().strips.push(v.to_string());
+                }
                 let frame = encode_frame(&payload);
                 actions.append(&mut session.handle(now(), ReceiverEvent::Bytes(&frame)));
             }

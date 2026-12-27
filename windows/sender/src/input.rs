@@ -15,8 +15,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Pointer::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE,
-    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SetCursorPos,
+    GetCursorPos, GetSystemMetrics, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE,
+    PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::front;
@@ -83,13 +84,35 @@ impl Injector {
         }
     }
 
+    /// Put the pointer on a pixel, in line with the buttons that follow.
+    /// `SetCursorPos` is not: Blender heard of the button first, and took a
+    /// drag to start where the pointer had been before.
+    fn point(x: i32, y: i32) {
+        let screen = |i| unsafe { GetSystemMetrics(i) };
+        let scaled = |v: i32, start, size| {
+            // Windows rounds down on the way back.
+            let size = i64::from(screen(size)).max(1);
+            ((i64::from(v - screen(start)) * 65536 + size - 1) / size) as i32
+        };
+        Self::mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            scaled(x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
+            scaled(y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN),
+            0,
+        );
+    }
+
     fn buttons(flags: MOUSE_EVENT_FLAGS, data: i32) {
+        Self::mouse(flags, 0, 0, data);
+    }
+
+    fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
+                    dx,
+                    dy,
                     mouseData: data as u32,
                     dwFlags: flags,
                     time: 0,
@@ -102,9 +125,7 @@ impl Injector {
 
     pub fn touch(&mut self, t: &Touch) {
         let p = self.to_screen(t.x, t.y);
-        unsafe {
-            let _ = SetCursorPos(p.x, p.y);
-        }
+        Self::point(p.x, p.y);
         match t.phase {
             TouchPhase::Began if !self.mouse_down => {
                 Self::buttons(MOUSEEVENTF_LEFTDOWN, 0);
@@ -231,15 +252,13 @@ impl Injector {
     fn navigate(&mut self, todo: Vec<Do>) {
         for step in todo {
             match step {
-                Do::To((x, y)) => unsafe {
-                    let _ = SetCursorPos(x.round() as i32, y.round() as i32);
-                },
-                Do::By((x, y)) => unsafe {
+                Do::To((x, y)) => Self::point(x.round() as i32, y.round() as i32),
+                Do::By((x, y)) => {
                     let mut at = POINT::default();
-                    if GetCursorPos(&mut at).is_ok() {
-                        let _ = SetCursorPos(at.x + x.round() as i32, at.y + y.round() as i32);
+                    if unsafe { GetCursorPos(&mut at) }.is_ok() {
+                        Self::point(at.x + x.round() as i32, at.y + y.round() as i32);
                     }
-                },
+                }
                 Do::Middle(true) => Self::buttons(MOUSEEVENTF_MIDDLEDOWN, 0),
                 Do::Middle(false) => Self::buttons(MOUSEEVENTF_MIDDLEUP, 0),
                 Do::Shift(on) if !self.keys.holds(VK_SHIFT) => keys::send(VK_SHIFT.0, on),
@@ -306,6 +325,14 @@ impl Injector {
                 pressure.max(1),
             ),
             PencilPhase::Up => {
+                // Windows lifts a pen where it last was: without a move, a
+                // stroke would miss its last point.
+                if self.pen_down && self.pen_at != Some(self.to_screen(p.x, p.y)) {
+                    let contact =
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+                    let last = pressure.max(1);
+                    self.inject_pen(p.x, p.y, contact, last, tilt, rotation);
+                }
                 self.pen_down = false;
                 (POINTER_FLAG_INRANGE | POINTER_FLAG_UP, 0)
             }
