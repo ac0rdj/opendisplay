@@ -31,7 +31,7 @@ final class PenModelTests: XCTestCase {
     }
 
     func testFillsTheGapInTheBrushesOwnColourAndWidth() throws {
-        let (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
+        var (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
         let ink = try XCTUnwrap(g.ink(at: now, tip: CGPoint(x: tip + 6, y: 50)))
         XCTAssertEqual(ink.colour, red)
         for w in ink.widths { XCTAssertEqual(w, 7, accuracy: 1.5) }
@@ -48,12 +48,12 @@ final class PenModelTests: XCTestCase {
 
     func testDrawsNothingWithoutASteadyColour() {
         // A dragged window or a photo under a pan.
-        let (g, now, tip) = draw(delay: 0.04, ink: { YCbCr(y: ($0 * 37) % 200 + 16, cb: ($0 * 11) % 200, cr: 128) })
+        var (g, now, tip) = draw(delay: 0.04, ink: { YCbCr(y: ($0 * 37) % 200 + 16, cb: ($0 * 11) % 200, cr: 128) })
         XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
     }
 
     func testDrawsNothingWhenNoInkEverComes() {
-        let (g, now, tip) = draw(delay: 100, ink: { _ in self.red })
+        var (g, now, tip) = draw(delay: 100, ink: { _ in self.red })
         XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
     }
 
@@ -64,8 +64,25 @@ final class PenModelTests: XCTestCase {
         XCTAssertNil(g.ink(at: now + 0.3, tip: nil))
     }
 
+    func testDrawsNothingForAWideBrush() {
+        var (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red }, halfWidth: 40, steps: 120)
+        XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
+    }
+
+    func testOnceTakenBackItStaysAwayForTheStroke() {
+        var (g, now, tip) = draw(delay: 0.04, ink: { _ in self.red })
+        let read: GhostInk.Reader = { x, _ in Double(x) <= tip ? self.red : self.paper }
+        XCTAssertNotNil(g.ink(at: now, tip: nil))
+        g.add(CGPoint(x: tip + 4, y: 50), time: now + 0.004, read: { _, _ in self.paper })
+        XCTAssertNotNil(g.ink(at: now + 0.2, tip: nil), "the app only fell behind")
+        XCTAssertNil(g.ink(at: now + 0.6, tip: nil))
+        g.pictureChanged(at: now + 0.61, read: read)
+        g.add(CGPoint(x: tip + 8, y: 50), time: now + 0.61, read: { _, _ in self.paper })
+        XCTAssertNil(g.ink(at: now + 0.62, tip: nil), "no coming and going")
+    }
+
     func testDrawsNothingForAGrainyBrush() {
-        let (g, now, tip) = draw(delay: 0.04, ink: { $0 % 3 == 0 ? self.paper : self.red })
+        var (g, now, tip) = draw(delay: 0.04, ink: { $0 % 3 == 0 ? self.paper : self.red })
         XCTAssertNil(g.ink(at: now, tip: CGPoint(x: tip, y: 50)))
     }
 

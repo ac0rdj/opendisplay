@@ -17,6 +17,8 @@ struct Brush {
     var soft = 0.0        // share of the radius that fades out
     var grain = 0.0       // share of pixels the paper texture leaves bare
     var follow = 1.0      // under 1 the app smooths the line and trails the pen
+    var uneven = 0.0      // how much the paint thins out along the line
+    var stalls = false    // the app now and then stops drawing for 0.2 s
     var draws = true      // false: a slider or a button, no ink at all
 }
 
@@ -51,6 +53,7 @@ struct Canvas {
         for y in y0...y1 { for x in x0...x1 {
             let d = hypot(Double(x) - c.x, Double(y) - c.y)
             var a = b.soft > 0 ? min(max((r - d) / (r * b.soft), 0), 1) : min(max(r - d + 0.5, 0), 1)
+            if b.uneven > 0 { a *= 1 - b.uneven * (0.5 + 0.5 * sin(Double(x) / 23) * cos(Double(y) / 31)) }
             if b.grain > 0, Double((x &* 73856093 ^ y &* 19349663) & 1023) / 1023 < b.grain { a *= 0.15 }
             cover[y * W + x] = max(cover[y * W + x], Float(a * b.opacity))
         } }
@@ -81,6 +84,12 @@ func appPath(_ pens: [Pen], _ b: Brush) -> [Pen] {
     }
 }
 
+/// Runs for 0.3 s, stands still for 0.2 s, then catches up.
+func appClock(_ t: Double) -> Double {
+    let beat = (t / 0.5).rounded(.down) * 0.5
+    return min(t, beat + 0.3)
+}
+
 /// Draws the stroke three times in a row, as in hatching, so both a first
 /// stroke and one with a known brush count.
 func run(_ b: Brush, _ kind: String, delay: Double = 0.045) -> Score {
@@ -106,7 +115,7 @@ func run(_ b: Brush, _ kind: String, delay: Double = 0.045) -> Score {
                 fed += 1
                 if fed == pens.count { ghost.end() }
             }
-            if b.draws { while inked < real.count, real[inked].time <= t - delay {
+            if b.draws { while inked < real.count, real[inked].time <= (b.stalls ? appClock(t) : t) - delay {
                 remote.line(real[inked - 1], real[inked], brush: b); inked += 1
             } }
             ghost.pictureChanged(at: t, read: read)
@@ -176,6 +185,9 @@ let brushes = [
     Brush(name: "pen"), Brush(name: "g-pen", size: 26, thin: 0.1), Brush(name: "marker 40%", size: 30, opacity: 0.4),
     Brush(name: "airbrush", size: 60, soft: 1), Brush(name: "pencil grain", size: 14, grain: 0.4),
     Brush(name: "stabilized", follow: 0.06), Brush(name: "big 90", size: 90), Brush(name: "hairline", size: 3),
+    Brush(name: "gouache 130", size: 130, opacity: 0.85, soft: 0.15, uneven: 0.45),
+    Brush(name: "gouache 40", size: 40, opacity: 0.85, soft: 0.15, uneven: 0.45),
+    Brush(name: "pen, stalls", stalls: true), Brush(name: "big, stalls", size: 90, stalls: true),
     Brush(name: "no ink", draws: false)]
 let strokes = ["curve", "taper", "zigzag", "scribble", "flick", "slow"]
 print("px on the iPad's 2360 px picture. gap: pen to nearest ink. wrong: instant ink the real ink never covers.")

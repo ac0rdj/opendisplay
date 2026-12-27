@@ -62,10 +62,15 @@ struct GhostInk {
     static let handover = 0.045
     /// No new ink under a moving pen for this long: stop guessing.
     static let patience = 0.15
+    /// The same once this stroke's own ink is known: the app only fell behind.
+    static let settledPatience = 0.35
     /// The last stroke's brush is good for the start of the next one, if that
     /// is soon and near: further off it may be a palette or a slider.
     static let styleLifetime = 1.5, styleReach = 500.0
     static let maxWidth = 160.0
+    /// Wider lines get no filler: the real ink, though late, already reaches
+    /// past the pen tip, so a guess at its colour could only be seen to change.
+    static let widestFiller = 60.0
     /// Longest guess past the last pen sample, about 4 mm on an iPad.
     static let furthestGuess = 40.0
     /// Signs of a brush that cannot be copied before giving up on it.
@@ -84,9 +89,11 @@ struct GhostInk {
     /// smooths lines and leaves them behind the pen.
     private var stopsShort = false
     private var carried: (colour: YCbCr, learnedAt: Double)?
-    private var startedAt = 0.0
     private var lastConfirmation = 0.0
     private(set) var drawing = false
+    /// The filler was on show in this stroke, and had to be taken back. It does
+    /// not return before the next one: a line that comes and goes looks broken.
+    private var shown = false, withdrawn = false
     /// Pen sample to ink-in-picture, for the overlay's statistics.
     private(set) var inkDelays: [Double] = []
 
@@ -104,9 +111,10 @@ struct GhostInk {
         colours.removeAll(keepingCapacity: true)
         confirmed = -1
         measuredTo = 0
-        startedAt = time
         lastConfirmation = time
         drawing = true
+        shown = false
+        withdrawn = false
         add(point, time: time, pressure: pressure, read: read)
     }
 
@@ -340,8 +348,15 @@ struct GhostInk {
     }
 
     /// What to draw now, ending at `tip` (the predicted pen position), or nil.
-    func ink(at time: Double, tip: CGPoint?) -> Ink? {
-        guard !samples.isEmpty, !stopsShort, strikes < Self.strikesToStop, let colour = colour(at: time) else { return nil }
+    mutating func ink(at time: Double, tip: CGPoint?) -> Ink? {
+        guard !samples.isEmpty, !withdrawn else { return nil }
+        guard !stopsShort, strikes < Self.strikesToStop, let colour = colour(at: time),
+              widths.widest <= Self.widestFiller else {
+            // Before any ink of its own the stroke may run over an older line of
+            // the same colour, where nothing can be seen to come or go.
+            withdrawn = shown && confirmed >= 0
+            return nil
+        }
         // Pen up: finish the gap, then get out of the way.
         if !drawing, time - samples[samples.count - 1].time > Self.patience { return nil }
         let settled = confirmations.last { time - $0.time >= Self.handover }?.index ?? 0
@@ -354,6 +369,7 @@ struct GhostInk {
             sizes.append(last)
         }
         guard points.count > 1 else { return nil }
+        shown = true
         return Ink(points: points, widths: sizes, colour: colour)
     }
 
@@ -385,9 +401,9 @@ struct GhostInk {
             guard let colour = brushColour(atLeast: Self.samplesToTrust) else { return nil }
             // A resting pen makes no new ink; only a moving one goes stale.
             let waiting = confirmed + 1 < samples.count ? samples[confirmed + 1].time : time
-            return time - max(lastConfirmation, waiting) < Self.patience ? colour : nil
+            return time - max(lastConfirmation, waiting) < Self.settledPatience ? colour : nil
         }
-        guard let carried, time - startedAt < Self.patience else { return nil }
+        guard let carried, time - lastConfirmation < Self.patience else { return nil }
         // Ink of another colour has already shown up: the brush changed.
         return colours.allSatisfy { $0.isThinned(Shade(ink: carried.colour, paper: $0.paper)) } ? carried.colour : nil
     }
@@ -413,6 +429,8 @@ struct BrushWidth {
         seen.append((pressure, width))
         if seen.count > 32 { seen.removeFirst(seen.count - 32) }
     }
+
+    var widest: Double { seen.map(\.width).max() ?? 0 }
 
     /// A straight line through the seen widths. Outside the pressures seen it
     /// follows the line only a little way.
