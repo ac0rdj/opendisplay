@@ -31,6 +31,36 @@ const ERASER: &str = "the eraser";
 /// Wheel units per video pixel of finger travel (120 = one notch).
 const WHEEL_PER_PIXEL: f64 = 2.0;
 
+/// The pressure of one stroke as it came in, for the log.
+#[derive(Default)]
+struct Stroke(Vec<f64>);
+
+impl Stroke {
+    fn note(&mut self, p: &Pencil) {
+        match p.phase {
+            PencilPhase::Down => self.0 = vec![p.pressure],
+            PencilPhase::Move if !self.0.is_empty() => self.0.push(p.pressure),
+            PencilPhase::Up => {
+                let all = std::mem::take(&mut self.0);
+                let Some(&first) = all.first() else { return };
+                // A pen in a hand never presses exactly alike for long.
+                let flat = all.iter().take_while(|v| **v == first).count();
+                let mut sorted = all.clone();
+                sorted.sort_by(f64::total_cmp);
+                tracing::info!(
+                    "pen stroke: {} samples, pressure first {first:.3} ({flat} alike), low {:.3}, middle {:.3}, high {:.3}, last {:.3}",
+                    all.len(),
+                    sorted[0],
+                    sorted[sorted.len() / 2],
+                    sorted[sorted.len() - 1],
+                    all[all.len() - 1],
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct Injector {
     rect: Rect,
     pen: Option<HSYNTHETICPOINTERDEVICE>,
@@ -46,6 +76,7 @@ pub struct Injector {
     eraser: bool,
     keys: Keys,
     hand: Hand,
+    stroke: Stroke,
     wheel_acc: (f64, f64),
 }
 
@@ -102,6 +133,7 @@ impl Injector {
             eraser: false,
             keys: Keys::default(),
             hand: Hand::new(rect),
+            stroke: Stroke::default(),
             wheel_acc: (0.0, 0.0),
         }
     }
@@ -241,6 +273,7 @@ impl Injector {
     }
 
     pub fn pencil(&mut self, p: &Pencil) {
+        self.stroke.note(p);
         let mut carves = false;
         if !self.pen_down {
             let erases = p.tool.as_deref() == Some("eraser");
