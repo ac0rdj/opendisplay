@@ -44,6 +44,8 @@ const ID_ADD_SCREEN: usize = 36;
 const ID_REAL_SIZE: usize = 37;
 /// The missing sizes have had time to settle (`Ui::check_sizes`).
 const TIMER_MODES: usize = 1;
+/// The desktop's screens have had time to settle (`Control::ClearIdle`).
+const TIMER_SCREENS: usize = 2;
 const ID_EXTEND: usize = 10;
 const ID_MIRROR: usize = 11;
 /// Mirror one specific screen: ID_MIRROR_SCREEN + index into `MIRROR_CHOICES`.
@@ -384,6 +386,9 @@ enum Control {
         runs: Vec<(String, RunConfig)>,
         restart: bool,
     },
+    /// The desktop's screens changed: take our virtual monitors off it when
+    /// no run uses one.
+    ClearIdle,
     Quit(Sender<()>),
 }
 
@@ -442,10 +447,22 @@ fn stop_runs(runs: Vec<Run>) {
     });
 }
 
+/// Whether any of `runs` streams a virtual monitor.
+fn extends<'a>(mut runs: impl Iterator<Item = &'a RunConfig>) -> bool {
+    runs.any(|c| c.display == "virtual")
+}
+
 fn controller(rx: Receiver<Control>) {
     let mut current: Vec<Run> = Vec::new();
     while let Ok(cmd) = rx.recv() {
         match cmd {
+            // Windows puts them back by itself, e.g. when another monitor
+            // is unplugged or its driver removed.
+            Control::ClearIdle => {
+                if driver::EXTEND && !extends(current.iter().map(|r| &r.cfg)) {
+                    display::detach_idle();
+                }
+            }
             Control::Set { runs, restart } => {
                 let (keep, stop): (Vec<Run>, Vec<Run>) = current.into_iter().partition(|r| {
                     !restart && runs.iter().any(|(k, c)| *k == r.key && *c == r.cfg)
@@ -1590,6 +1607,22 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             with_ui(|ui| ui.check_sizes(true));
             Some(LRESULT(0))
         }
+        // Windows sends several while it rearranges: wait for the last.
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_SCREENS, 2000, None);
+            }
+            None
+        }
+        WM_TIMER if wparam.0 == TIMER_SCREENS => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SCREENS);
+            }
+            with_ui(|ui| {
+                let _ = ui.control.send(Control::ClearIdle);
+            });
+            Some(LRESULT(0))
+        }
         WM_MENU_AT_ICON => {
             show_menu(hwnd, true);
             Some(LRESULT(0))
@@ -1811,5 +1844,37 @@ pub fn main() {
         }
         UI.with(|u| *u.borrow_mut() = None);
         let _ = ctl.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_extend_keeps_the_virtual_monitors() {
+        let runs = |modes: &[DisplayMode]| -> Vec<RunConfig> {
+            let dial = devices::Dial {
+                key: String::new(),
+                to: None,
+                receiver: None,
+                cable: None,
+            };
+            modes
+                .iter()
+                .map(|m| {
+                    Settings {
+                        display: *m,
+                        ..Settings::default()
+                    }
+                    .run_config(&dial)
+                })
+                .collect()
+        };
+        assert!(!extends([].iter()));
+        assert!(!extends(runs(&[DisplayMode::Mirror]).iter()));
+        assert!(extends(
+            runs(&[DisplayMode::Mirror, DisplayMode::Extend]).iter()
+        ));
     }
 }
