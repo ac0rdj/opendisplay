@@ -521,6 +521,19 @@ as `touches` or none of it, decided when its first finger lands, by
 `touchRegions` (below), and runs no local gesture rules on it. A receiver
 MUST NOT send `touches` unless `welcome.input` contains `"touches"`.
 
+`filtered` (bool, additive): `true` when exactly two fingers are down and the
+receiver already filtered them as one movement (middle, distance, angle). A
+sender SHOULD NOT smooth such a message again.
+
+**Finger timing** (additive): `scroll`, `magnify`, `rotate` and `touches` MAY
+carry `t` (number): when the fingers were there, in milliseconds on a clock
+of the receiver's that only runs forward. Only differences mean anything. A
+receiver sends every sample its panel took, so several may arrive together. A
+sender SHOULD space them by `t` rather than by arrival, or the content
+shakes: the official one plays all three back from one moment about 10 ms
+behind the newest sample. Momentum carries `t` too, dated on from the last
+finger sample. Without `t` a sender goes by arrival.
+
 **`rotate`** (additive at `pv` 3) carries `phase` (string): `"began"`,
 `"changed"`, `"ended"` or `"cancelled"`, and `rotation` (number): degrees
 since the previous message, counterclockwise positive, the semantics of

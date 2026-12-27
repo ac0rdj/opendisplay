@@ -1759,6 +1759,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         scheduleCaptureRecovery()
     }
 
+    /// When a finger gesture's sample happened, on the receiver's clock. A
+    /// debugging switch, `-timedGestures NO`, plays gestures as they arrive.
+    private static let playsTimedGestures = UserDefaults.standard.object(forKey: "timedGestures") == nil
+        || UserDefaults.standard.bool(forKey: "timedGestures")
+    private static func gestureTime(_ message: [String: Any]) -> Double? {
+        playsTimedGestures ? (message["t"] as? Double).map { $0 / 1000 } : nil
+    }
+
     /// The screen with the menu bar, which mirroring shows. The list has no
     /// fixed order, so its first entry can be another monitor.
     private static func mainDisplay(in content: SCShareableContent) -> SCDisplay? {
@@ -2926,15 +2934,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         case "scroll":
             if let dx = obj["dx"] as? Double, let dy = obj["dy"] as? Double {
                 inputInjector?.handleScroll(dx: dx, dy: dy, phase: obj["phase"] as? String,
-                                            fingers: obj["fingers"] as? Int)
+                                            fingers: obj["fingers"] as? Int, time: Self.gestureTime(obj))
             }
         case "magnify":
             if let phase = obj["phase"] as? String {
-                inputInjector?.handleMagnify(phase: phase, magnification: obj["m"] as? Double ?? 0)
+                inputInjector?.handleMagnify(phase: phase, magnification: obj["m"] as? Double ?? 0, time: Self.gestureTime(obj))
             }
         case "rotate":
             if let phase = obj["phase"] as? String {
-                inputInjector?.handleRotate(phase: phase, rotation: obj["rotation"] as? Double ?? 0)
+                inputInjector?.handleRotate(phase: phase, rotation: obj["rotation"] as? Double ?? 0, time: Self.gestureTime(obj))
             }
         case InputFeature.touches:
             // Touch passthrough: raw fingers for a debug-Chrome tab, injected

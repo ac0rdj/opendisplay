@@ -63,20 +63,20 @@ extension SelfTest {
 
         lock.withLock { frameAges = [] }
         receiver.sendTouch(phase: "moved", x: 0.54, y: 0.5)
-        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 1.5 : 0, dy: $0 == .changed ? 1 : 0, phase: $0.rawValue, fingers: 2) }
+        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 1.5 : 0, dy: $0 == .changed ? 1 : 0, phase: $0.rawValue, fingers: 2, time: CACurrentMediaTime()) }
         shot("5-pan")
-        await gesture(steps: 60) { receiver.sendMagnify(phase: $0.rawValue, magnification: $0 == .changed ? 0.01 : 0) }
+        await gesture(steps: 60) { receiver.sendMagnify(phase: $0.rawValue, magnification: $0 == .changed ? 0.01 : 0, time: CACurrentMediaTime()) }
         shot("6-zoom")
-        await gesture(steps: 60) { receiver.sendRotate(phase: $0.rawValue, rotation: $0 == .changed ? 0.5 : 0) }
+        await gesture(steps: 60) { receiver.sendRotate(phase: $0.rawValue, rotation: $0 == .changed ? 0.5 : 0, time: CACurrentMediaTime()) }
         shot("7-turn")
         await gesture(steps: 60) {
             let on = $0 == .changed
-            receiver.sendScroll(dx: on ? -1.5 : 0, dy: on ? -1 : 0, phase: $0.rawValue, fingers: 2)
-            receiver.sendMagnify(phase: $0.rawValue, magnification: on ? -0.01 : 0)
-            receiver.sendRotate(phase: $0.rawValue, rotation: on ? -0.5 : 0)
+            receiver.sendScroll(dx: on ? -1.5 : 0, dy: on ? -1 : 0, phase: $0.rawValue, fingers: 2, time: CACurrentMediaTime())
+            receiver.sendMagnify(phase: $0.rawValue, magnification: on ? -0.01 : 0, time: CACurrentMediaTime())
+            receiver.sendRotate(phase: $0.rawValue, rotation: on ? -0.5 : 0, time: CACurrentMediaTime())
         }
         shot("8-together")
-        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 3 : 0, dy: 0, phase: $0.rawValue, fingers: 1) }
+        await gesture(steps: 60) { receiver.sendScroll(dx: $0 == .changed ? 3 : 0, dy: 0, phase: $0.rawValue, fingers: 1, time: CACurrentMediaTime()) }
         shot("9-one-finger")
         say("key strip: " + receiver.stripActions.map(\.rawValue).joined(separator: " ")
             + (receiver.allowsInstantInk ? "" : ", no instant ink"))

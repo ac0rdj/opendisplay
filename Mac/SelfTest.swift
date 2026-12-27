@@ -206,18 +206,18 @@ final class SelfTest {
         defer { front?.activate() }
         try? await Task.sleep(for: .milliseconds(300))
         receiver.sendTouch(phase: "moved", x: 0.5, y: 0.5)
-        receiver.sendScroll(dx: 0, dy: 0, phase: "began")
-        receiver.sendMagnify(phase: "began", magnification: 0)
-        receiver.sendRotate(phase: "began", rotation: 0)
+        receiver.sendScroll(dx: 0, dy: 0, phase: "began", time: CACurrentMediaTime())
+        receiver.sendMagnify(phase: "began", magnification: 0, time: CACurrentMediaTime())
+        receiver.sendRotate(phase: "began", rotation: 0, time: CACurrentMediaTime())
         for _ in 0..<60 {
-            receiver.sendScroll(dx: 4, dy: 2, phase: "changed")
-            receiver.sendMagnify(phase: "changed", magnification: 0.01)
-            receiver.sendRotate(phase: "changed", rotation: 0.5)
+            receiver.sendScroll(dx: 4, dy: 2, phase: "changed", time: CACurrentMediaTime())
+            receiver.sendMagnify(phase: "changed", magnification: 0.01, time: CACurrentMediaTime())
+            receiver.sendRotate(phase: "changed", rotation: 0.5, time: CACurrentMediaTime())
             try? await Task.sleep(for: .milliseconds(8))
         }
-        receiver.sendScroll(dx: 0, dy: 0, phase: "ended")
-        receiver.sendMagnify(phase: "ended", magnification: 0)
-        receiver.sendRotate(phase: "ended", rotation: 0)
+        receiver.sendScroll(dx: 0, dy: 0, phase: "ended", time: CACurrentMediaTime())
+        receiver.sendMagnify(phase: "ended", magnification: 0, time: CACurrentMediaTime())
+        receiver.sendRotate(phase: "ended", rotation: 0, time: CACurrentMediaTime())
         try? await Task.sleep(for: .milliseconds(400))
         check(abs(canvas.pan.x - 120) < 3 && abs(canvas.pan.y - 60) < 3,
               "pan arrives whole: \(Int(canvas.pan.x)),\(Int(canvas.pan.y)) of 120,60 pt")
@@ -302,9 +302,9 @@ final class SelfTest {
         canvas.resetPen(); canvas.resetGestures()
         for i in 0...60 { sample(i == 0 ? "down" : "move", x: 0.3 + Double(i) / 200, y: 0.6); await pause(4) }
         sample("up", x: 0.6, y: 0.6)
-        receiver.sendScroll(dx: 0, dy: 0, phase: "began")
-        for _ in 0..<60 { receiver.sendScroll(dx: 4, dy: 2, phase: "changed"); await pause(4) }
-        receiver.sendScroll(dx: 0, dy: 0, phase: "ended")
+        receiver.sendScroll(dx: 0, dy: 0, phase: "began", time: CACurrentMediaTime())
+        for _ in 0..<60 { receiver.sendScroll(dx: 4, dy: 2, phase: "changed", time: CACurrentMediaTime()); await pause(4) }
+        receiver.sendScroll(dx: 0, dy: 0, phase: "ended", time: CACurrentMediaTime())
         await pause(400)
         check(abs(canvas.pan.x - 120) < 3 && canvas.ups == 1, "a pan right after the pen lifts arrives whole (\(Int(canvas.pan.x)) of 120 pt)")
 

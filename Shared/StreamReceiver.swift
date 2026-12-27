@@ -1446,17 +1446,19 @@ final class StreamReceiver: ObservableObject {
 
     /// Two-finger scroll: dx/dy in video pixels (natural-scrolling sign).
     /// `phase` (PROTOCOL.md 6.1) only when `macSupportsScrollPhase`.
-    func sendScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil) {
+    /// `time` (UITouch.timestamp) lets the sender play the movement evenly.
+    func sendScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil, time: TimeInterval? = nil) {
         var msg: [String: Any] = ["type": "scroll", "dx": dx, "dy": dy]
         if let phase { msg["phase"] = phase }
         if let fingers { msg["fingers"] = fingers }
+        if let time { msg["t"] = time * 1000 }
         sendControl(msg)
     }
 
     /// Pinch: `magnification` is the relative scale change since the last
     /// message. Only when `macSupportsMagnify`.
-    func sendMagnify(phase: String, magnification: Double) {
-        sendControl(["type": "magnify", "phase": phase, "m": magnification])
+    func sendMagnify(phase: String, magnification: Double, time: TimeInterval) {
+        sendControl(["type": "magnify", "phase": phase, "m": magnification, "t": time * 1000])
     }
 
     /// Ask the Mac to perform a system action named in `macActions`.
@@ -1467,18 +1469,23 @@ final class StreamReceiver: ObservableObject {
     /// One passthrough frame: every finger still down after this change
     /// (normalized, radius in points, force 0...1), empty after the last
     /// lift. Only when `macSupportsTouches`.
-    func sendTouches(phase: String, points: [(id: Int, x: Double, y: Double, r: Double, f: Double)]) {
-        sendControl([
+    /// `filtered`: the two fingers went through TwoFingerFilter.
+    func sendTouches(phase: String, points: [(id: Int, x: Double, y: Double, r: Double, f: Double)],
+                     time: TimeInterval, filtered: Bool = false) {
+        var msg: [String: Any] = [
             "type": InputFeature.touches,
             "phase": phase,
             "points": points.map { ["id": $0.id, "x": $0.x, "y": $0.y, "r": $0.r, "f": $0.f] },
-        ])
+            "t": time * 1000,
+        ]
+        if filtered { msg["filtered"] = true }
+        sendControl(msg)
     }
 
     /// Two-finger rotation: `rotation` is degrees since the previous message,
     /// counterclockwise positive (NSEvent.rotation). Only when `macSupportsRotate`.
-    func sendRotate(phase: String, rotation: Double) {
-        sendControl(["type": "rotate", "phase": phase, "rotation": rotation])
+    func sendRotate(phase: String, rotation: Double, time: TimeInterval) {
+        sendControl(["type": "rotate", "phase": phase, "rotation": rotation, "t": time * 1000])
     }
 
     /// Apple Pencil stroke/hover. azimuth, altitude and rotation (barrel roll,

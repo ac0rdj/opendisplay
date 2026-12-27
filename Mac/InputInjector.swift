@@ -75,6 +75,7 @@ final class InputInjector {
 
     deinit {
         scrollTick?.cancel()
+        playTimer?.cancel()
     }
 
     /// The pen lane and the main connection both inject, each from its own
@@ -251,7 +252,9 @@ final class InputInjector {
     /// `phase` is the wire's optional `scroll.phase`; with it the events carry
     /// trackpad scroll and momentum phases (see ScrollPhaser).
     /// `fingers` is how many are on the glass, for apps where that matters.
-    func handleScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil) {
+    /// `time` is the wire's optional `t` in seconds: with it the movement is
+    /// played back evenly (GesturePlayer), without it as it arrives.
+    func handleScroll(dx: Double, dy: Double, phase: String? = nil, fingers: Int? = nil, time: Double? = nil) {
         // CGDisplayPixelsWide answers in points for a HiDPI mode; only the
         // mode knows the real pixels. Off by two, the canvas outran the fingers.
         let mode = CGDisplayCopyDisplayMode(displayID)
@@ -268,6 +271,7 @@ final class InputInjector {
         gestureQueue.async { [self] in
             // Once per gesture: its momentum belongs to the same fingers.
             if phase == "began" { scrollHoldsShift = fingers == 2 && FrontApp.shared.profile.panHoldsShift }
+            if let time { return play(.pan, phase, dx / scale, dy / scale, time) }
             for e in scrollSmoother.receive(phase: phase, dx: dx / scale, dy: dy / scale) { postScroll(e) }
             if !scrollSmoother.isIdle { startScrollTick() }
         }
@@ -277,9 +281,54 @@ final class InputInjector {
     /// because it disconnected mid-gesture.
     func endScrollGestures() {
         gestureQueue.async { [self] in
+            for step in player.finish() { post(step) }
+            stopPlaying()
             for e in scrollSmoother.finish() { postScroll(e) }
             stopScrollTick()
             if magnifying { applyMagnify(phase: "ended", magnification: 0) }
+            if rotating { applyRotate(phase: "ended", rotation: 0) }
+        }
+    }
+
+    // MARK: Playback of timed gestures (`gestureQueue` only)
+
+    private var player = GesturePlayer()
+    private var playerPhaser = ScrollPhaser()
+    private var screenTick: ScreenTick?
+    private var playTimer: DispatchSourceTimer?
+
+    private func play(_ gesture: GesturePlayer.Gesture, _ phase: String, _ dx: Double, _ dy: Double, _ time: Double) {
+        player.add(gesture, phase: phase, dx: dx, dy: dy, time: time, now: ProcessInfo.processInfo.systemUptime)
+        guard screenTick == nil, playTimer == nil else { return }
+        let tick = { [weak self] in
+            guard let self else { return }
+            for step in self.player.tick(now: ProcessInfo.processInfo.systemUptime) { self.post(step) }
+            if self.player.isIdle { self.stopPlaying() }
+        }
+        let screen = ScreenTick(display: displayID, queue: gestureQueue, action: tick)
+        if screen.start() { screenTick = screen; return }
+        let timer = DispatchSource.makeTimerSource(queue: gestureQueue)
+        timer.schedule(deadline: .now(), repeating: .microseconds(8_333), leeway: .microseconds(500))
+        timer.setEventHandler(handler: tick)
+        timer.resume()
+        playTimer = timer
+    }
+
+    private func stopPlaying() {
+        screenTick?.stop()
+        screenTick = nil
+        playTimer?.cancel()
+        playTimer = nil
+    }
+
+    private func post(_ step: GesturePlayer.Step) {
+        switch step.gesture {
+        case .pan:
+            for e in playerPhaser.events(phase: step.phase, dx: step.dx, dy: step.dy)
+            where e.dx != 0 || e.dy != 0 || !step.phase.hasSuffix("hanged") { postScroll(e) }
+        // Zoom adds up in logarithms, so any split of it gives the same zoom.
+        case .zoom: applyMagnify(phase: step.phase, magnification: exp(step.dx) - 1)
+        case .turn: applyRotate(phase: step.phase, rotation: step.dx)
         }
     }
 
@@ -362,8 +411,11 @@ final class InputInjector {
     /// `magnification` is the relative change since the previous message
     /// (NSEvent.magnification semantics); `phase` is began, changed, ended or
     /// cancelled.
-    func handleMagnify(phase: String, magnification: Double) {
-        gestureQueue.async { [self] in applyMagnify(phase: phase, magnification: magnification) }
+    func handleMagnify(phase: String, magnification: Double, time: Double? = nil) {
+        gestureQueue.async { [self] in
+            if let time { return play(.zoom, phase, log(max(1 + magnification, 0.01)), 0, time) }
+            applyMagnify(phase: phase, magnification: magnification)
+        }
     }
 
     private func applyMagnify(phase: String, magnification: Double) {
@@ -402,9 +454,12 @@ final class InputInjector {
 
     /// `rotation` is degrees since the previous message (NSEvent.rotation
     /// semantics); `phase` is began, changed, ended or cancelled.
-    func handleRotate(phase: String, rotation: Double) {
+    func handleRotate(phase: String, rotation: Double, time: Double? = nil) {
         if phase == "began" || phase == "changed", FrontApp.shared.profile.ignoresTurn { return }
-        gestureQueue.async { [self] in applyRotate(phase: phase, rotation: rotation) }
+        gestureQueue.async { [self] in
+            if let time { return play(.turn, phase, rotation, 0, time) }
+            applyRotate(phase: phase, rotation: rotation)
+        }
     }
 
     private func applyRotate(phase: String, rotation: Double) {

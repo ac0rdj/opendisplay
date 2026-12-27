@@ -11,6 +11,9 @@ Private fork of peetzweg/opendisplay plus its open PR #545. Everything lands on
 - `OpenDisplay -selftestPort 9000 --selftest` streams a test canvas to the iPad
   app in a simulator and prints the gestures that come back. Zoom and turn only
   reach the frontmost app.
+- `tools/gesture/run.sh locked` scores how evenly a two-finger pan, zoom and
+  turn reaches the app. Run it before and after a change to
+  `TwoFingerFilter` or `GesturePlayer`.
 - `tools/ghost-ink/run.sh` scores instant ink against several brushes in ten
   seconds. Run it after any change to `Shared/GhostInk.swift`.
 - Keep the 72 Mbps cap in `VideoEncoder`: 500 Mbps has panicked Macs.

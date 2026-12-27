@@ -943,6 +943,7 @@ struct VideoLayerView: UIViewRepresentable {
         transform.allowedTouchTypes = [UITouch.TouchType.direct.rawValue as NSNumber]
         transform.delegate = view.pinchRotateDelegate
         view.addGestureRecognizer(transform)
+        view.twoFingers = transform
         let trackpadOnly = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
 
         let pinch = UIPinchGestureRecognizer(target: view, action: #selector(VideoView.didPinch(_:)))
@@ -1289,7 +1290,9 @@ struct VideoLayerView: UIViewRepresentable {
                 gestureTransformed = pinchGate.isOpen || rotateGate.isOpen
                 // Start from where recognition happened: the slop the fingers
                 // travelled before it would otherwise land as one jump.
-                lastPan = recognizer.translation(in: self)
+                panFollowsTransform = twoFingers?.latest != nil && recognizer.numberOfTouches == 2
+                lastPan = panFollowsTransform ? twoFingers!.latest!.centre : recognizer.translation(in: self)
+                lastPanTime = panFollowsTransform ? twoFingers!.latest!.time : 0
                 scrollPhased = receiver?.macSupportsScrollPhase ?? false
                 scrollStarted = false
                 // macOS delivers scroll to whatever sits under the cursor, and
@@ -1303,22 +1306,27 @@ struct VideoLayerView: UIViewRepresentable {
                     receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
                 }
             case .changed:
-                let t = recognizer.translation(in: self)
-                // Deltas in video pixels, natural-scrolling direction.
-                let dx = (t.x - lastPan.x) / scale, dy = (t.y - lastPan.y) / scale
-                lastPan = t
                 if pinchGate.isOpen || rotateGate.isOpen { pointAtFingers(recognizer) }
-                if scrollPhased {
-                    receiver?.sendScroll(dx: dx, dy: dy, phase: scrollStarted ? "changed" : "began", fingers: 2)
-                    scrollStarted = true
-                } else {
-                    receiver?.sendScroll(dx: dx, dy: dy)
+                let steps = panFollowsTransform ? (twoFingers?.samples ?? []).map { ($0.time, $0.centre) }
+                    : [(gestureNow(CACurrentMediaTime()), recognizer.translation(in: self))]
+                for (time, at) in steps where time > lastPanTime {
+                    lastPanTime = time
+                    // Deltas in video pixels, natural-scrolling direction.
+                    let dx = (at.x - lastPan.x) / scale, dy = (at.y - lastPan.y) / scale
+                    lastPan = at
+                    noteGesture(at: time)
+                    if scrollPhased {
+                        receiver?.sendScroll(dx: dx, dy: dy, phase: scrollStarted ? "changed" : "began", fingers: 2, time: time)
+                        scrollStarted = true
+                    } else {
+                        receiver?.sendScroll(dx: dx, dy: dy)
+                    }
                 }
             default:
                 twoFingerActive = false
                 guard scrollPhased, scrollStarted else { return }
                 scrollStarted = false
-                receiver?.sendScroll(dx: 0, dy: 0, phase: "ended")
+                receiver?.sendScroll(dx: 0, dy: 0, phase: "ended", time: lastGestureTime)
                 if recognizer.state == .ended, !gestureTransformed {
                     startMomentum(velocity: recognizer.velocity(in: self), videoScale: scale)
                 }
@@ -1371,7 +1379,7 @@ struct VideoLayerView: UIViewRepresentable {
                 return
             }
             receiver?.sendScroll(dx: dx / momentumVideoScale, dy: dy / momentumVideoScale,
-                                 phase: momentumStarted ? "momentumChanged" : "momentumBegan")
+                                 phase: momentumStarted ? "momentumChanged" : "momentumBegan", time: gestureNow(link.timestamp))
             momentumStarted = true
         }
 
@@ -1382,7 +1390,7 @@ struct VideoLayerView: UIViewRepresentable {
             momentumLink = nil
             if momentumStarted {
                 momentumStarted = false
-                receiver?.sendScroll(dx: 0, dy: 0, phase: "momentumEnded")
+                receiver?.sendScroll(dx: 0, dy: 0, phase: "momentumEnded", time: gestureNow(momentumLastTimestamp))
             }
         }
 
@@ -1427,13 +1435,33 @@ struct VideoLayerView: UIViewRepresentable {
         /// 3° of turn, 2% of zoom: less is the wobble of a pan.
         private var rotateGate = GestureGate(threshold: .pi / 180 * 3)
         private var pinchGate = GestureGate(threshold: 0.02)
+        /// Pans too, while it runs: its fingers are filtered as one movement.
+        weak var twoFingers: TwoFingerTransform?
+        private var panFollowsTransform = false
+        /// The newest sample sent, on UITouch's clock. An end carries it: the
+        /// lift itself may be reported late.
+        private var lastGestureTime: TimeInterval = 0
+        private var lastPanTime: TimeInterval = 0
+        /// How old a finger sample is when it goes out, at best. A flick has
+        /// no fingers; dated the same way, it carries on where they left off.
+        private var sampleAge: TimeInterval = 0.05
+
+        private func noteGesture(at time: TimeInterval) {
+            guard time > lastGestureTime else { return }
+            lastGestureTime = time
+            sampleAge = max(min(CACurrentMediaTime() - time, sampleAge + 0.0001), 0)
+        }
+
+        private func gestureNow(_ time: TimeInterval) -> TimeInterval { max(time - sampleAge, lastGestureTime) }
         /// This two-finger gesture zoomed or turned, so lifting it is not a flick.
         private var gestureTransformed = false
 
         /// The Mac zooms and turns around the pointer. While the fingers also
         /// move the canvas, the pointer has to travel with them.
         private func pointAtFingers(_ recognizer: UIGestureRecognizer) {
-            guard recognizer.numberOfTouches >= 2, let n = normalized(recognizer.location(in: self)) else { return }
+            guard recognizer.numberOfTouches >= 2,
+                  let n = normalized(panFollowsTransform || recognizer is TwoFingerTransform
+                                     ? twoFingers?.latest?.centre ?? recognizer.location(in: self) : recognizer.location(in: self)) else { return }
             lastNorm = n
             receiver?.sendTouch(phase: "moved", x: n.x, y: n.y)
         }
@@ -1444,23 +1472,30 @@ struct VideoLayerView: UIViewRepresentable {
 
         @objc func didTransform(_ recognizer: TwoFingerTransform) {
             veil.noteTouch(at: CACurrentMediaTime())
-            if receiver?.macSupportsMagnify == true { zoom(recognizer.logScale, recognizer) }
-            if receiver?.macSupportsRotate == true { turn(recognizer.rotation, recognizer) }
-            joinGates(recognizer)
-        }
-
-        /// Once two fingers zoom or turn, they do both, as in an iPad app.
-        private func joinGates(_ recognizer: TwoFingerTransform) {
-            guard recognizer.state == .began || recognizer.state == .changed,
-                  receiver?.macSupportsMagnify == true, receiver?.macSupportsRotate == true else { return }
-            if pinchGate.isOpen, rotateGate.join(at: recognizer.rotation) {
-                receiver?.sendRotate(phase: "began", rotation: 0)
-            } else if rotateGate.isOpen, pinchGate.join(at: recognizer.logScale) {
-                receiver?.sendMagnify(phase: "began", magnification: 0)
+            let ends = recognizer.state != .began && recognizer.state != .changed
+            for sample in ends ? recognizer.samples.suffix(1) : recognizer.samples[...] {
+                noteGesture(at: sample.time)
+                if receiver?.macSupportsMagnify == true { zoom(sample.logScale, recognizer) }
+                if receiver?.macSupportsRotate == true { turn(sample.rotation, recognizer) }
+                joinGates(recognizer, sample)
             }
         }
 
-        @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) { turn(Double(recognizer.rotation), recognizer) }
+        /// Once two fingers zoom or turn, they do both, as in an iPad app.
+        private func joinGates(_ recognizer: TwoFingerTransform, _ sample: TwoFingerTransform.Sample) {
+            guard recognizer.state == .began || recognizer.state == .changed,
+                  receiver?.macSupportsMagnify == true, receiver?.macSupportsRotate == true else { return }
+            if pinchGate.isOpen, rotateGate.join(at: sample.rotation) {
+                receiver?.sendRotate(phase: "began", rotation: 0, time: lastGestureTime)
+            } else if rotateGate.isOpen, pinchGate.join(at: sample.logScale) {
+                receiver?.sendMagnify(phase: "began", magnification: 0, time: lastGestureTime)
+            }
+        }
+
+        @objc func didRotate(_ recognizer: UIRotationGestureRecognizer) {
+            lastGestureTime = gestureNow(CACurrentMediaTime())
+            turn(Double(recognizer.rotation), recognizer)
+        }
 
         private func turn(_ radians: Double, _ recognizer: UIGestureRecognizer) {
             switch recognizer.state {
@@ -1471,13 +1506,13 @@ struct VideoLayerView: UIViewRepresentable {
                     stopMomentum()
                     gestureTransformed = true
                     pointAtFingers(recognizer)
-                    receiver?.sendRotate(phase: "began", rotation: 0)
+                    receiver?.sendRotate(phase: "began", rotation: 0, time: lastGestureTime)
                 case .changed(let radians):
-                    receiver?.sendRotate(phase: "changed", rotation: Self.macDegrees(radians))
+                    receiver?.sendRotate(phase: "changed", rotation: Self.macDegrees(radians), time: lastGestureTime)
                 }
             default:
                 guard rotateGate.close() else { return }
-                receiver?.sendRotate(phase: recognizer.state == .ended ? "ended" : "cancelled", rotation: 0)
+                receiver?.sendRotate(phase: recognizer.state == .ended ? "ended" : "cancelled", rotation: 0, time: lastGestureTime)
             }
         }
 
@@ -1555,6 +1590,7 @@ struct VideoLayerView: UIViewRepresentable {
         }
 
         @objc func didPinch(_ recognizer: UIPinchGestureRecognizer) {
+            lastGestureTime = gestureNow(CACurrentMediaTime())
             zoom(log(Double(max(recognizer.scale, 0.01))), recognizer)
         }
 
@@ -1568,14 +1604,14 @@ struct VideoLayerView: UIViewRepresentable {
                     stopMomentum()
                     gestureTransformed = true
                     pointAtFingers(recognizer)
-                    receiver?.sendMagnify(phase: "began", magnification: 0)
+                    receiver?.sendMagnify(phase: "began", magnification: 0, time: lastGestureTime)
                 case .changed(let step):
                     // Relative change, so the Mac's running product equals the pinch.
-                    receiver?.sendMagnify(phase: "changed", magnification: exp(step) - 1)
+                    receiver?.sendMagnify(phase: "changed", magnification: exp(step) - 1, time: lastGestureTime)
                 }
             default:
                 guard pinchGate.close() else { return }
-                receiver?.sendMagnify(phase: recognizer.state == .ended ? "ended" : "cancelled", magnification: 0)
+                receiver?.sendMagnify(phase: recognizer.state == .ended ? "ended" : "cancelled", magnification: 0, time: lastGestureTime)
             }
         }
 
@@ -1703,27 +1739,27 @@ struct VideoLayerView: UIViewRepresentable {
 
         private func continueFingerScroll(_ touch: UITouch, _ event: UIEvent?) {
             guard let scale = videoScale() else { return }
-            var dx: CGFloat = 0, dy: CGFloat = 0
-            for t in event?.samples(for: touch) ?? [touch] {
+            for t in event?.samples(for: touch) ?? [touch] where t.timestamp > lastGestureTime {
                 let p = t.location(in: self)
-                dx += p.x - lastFingerPoint.x
-                dy += p.y - lastFingerPoint.y
+                let dx = p.x - lastFingerPoint.x, dy = p.y - lastFingerPoint.y
                 lastFingerPoint = p
+                noteGesture(at: t.timestamp)
                 fingerSamples.append((t.timestamp, p))
+                // Natural direction: content follows the finger. A finger that
+                // stops says so too, or the computer would think it went on.
+                guard fingerScrollStarted || dx != 0 || dy != 0 else { continue }
+                receiver?.sendScroll(dx: dx / scale, dy: dy / scale,
+                                     phase: fingerScrollStarted ? "changed" : "began", fingers: 1, time: t.timestamp)
+                fingerScrollStarted = true
             }
             if let last = fingerSamples.last?.t {
                 fingerSamples.removeAll { last - $0.t > 0.1 }
             }
-            guard dx != 0 || dy != 0 else { return }
-            // Natural direction: content follows the finger.
-            receiver?.sendScroll(dx: dx / scale, dy: dy / scale,
-                                 phase: fingerScrollStarted ? "changed" : "began", fingers: 1)
-            fingerScrollStarted = true
         }
 
         private func endFingerScroll(liftedAt time: TimeInterval?) {
             if fingerScrollStarted {
-                receiver?.sendScroll(dx: 0, dy: 0, phase: "ended")
+                receiver?.sendScroll(dx: 0, dy: 0, phase: "ended", time: lastGestureTime)
                 // Velocity over the last ~0.1 s; a finger that stopped before
                 // lifting has none (it set the content down, no flick).
                 if let time, let scale = videoScale(),
@@ -1935,6 +1971,16 @@ struct VideoLayerView: UIViewRepresentable {
                       receiver?.touchRegions.contains(x: n.x, y: n.y) == true
                 else { return [] }
             }
+            // Both fingers of a pair go filtered, one frame per panel sample.
+            let pair = phase == "moved" && passthroughIDs.count == 2
+                ? (event?.allTouches ?? []).filter { passthroughIDs[ObjectIdentifier($0)] != nil }
+                    .sorted { passthroughIDs[ObjectIdentifier($0)]! < passthroughIDs[ObjectIdentifier($1)]! } : []
+            if pair.count == 2, let event {
+                sendPair(pair[0], pair[1], event)
+                return Set(fingers.filter { passthroughIDs[ObjectIdentifier($0)] != nil })
+            }
+            passthroughFilter = TwoFingerFilter()
+            passthroughTime = 0
             var taken: Set<UITouch> = []
             for touch in fingers {
                 let key = ObjectIdentifier(touch)
@@ -1957,9 +2003,26 @@ struct VideoLayerView: UIViewRepresentable {
             }
             // One finger cancelled while others stay is just that finger lifting.
             receiver?.sendTouches(phase: phase == "cancelled" && !points.isEmpty ? "ended" : phase,
-                                  points: points)
+                                  points: points, time: fingers.map(\.timestamp).max() ?? 0)
             if passthroughIDs.isEmpty { nextPassthroughID = 1 }
             return taken
+        }
+
+        private var passthroughFilter = TwoFingerFilter()
+        private var passthroughTime: TimeInterval = 0
+
+        private func sendPair(_ a: UITouch, _ b: UITouch, _ event: UIEvent) {
+            for sample in event.pairs(a, b, in: self) where sample.time > passthroughTime {
+                passthroughTime = sample.time
+                let fingers = passthroughFilter.filter(sample.a, sample.b, at: sample.time).fingers
+                for (touch, at) in [(a, fingers.0), (b, fingers.1)] {
+                    guard let id = passthroughIDs[ObjectIdentifier(touch)], let n = normalized(at) else { continue }
+                    passthroughPoints[id] = (n.x, n.y, Double(touch.majorRadius), Self.passthroughForce(touch))
+                }
+                receiver?.sendTouches(phase: "moved", points: passthroughPoints.sorted { $0.key < $1.key }.map {
+                    (id: $0.key, x: $0.value.x, y: $0.value.y, r: $0.value.r, f: $0.value.f)
+                }, time: sample.time, filtered: true)
+            }
         }
 
         /// Pencil touches that landed in Scroll mode: they take the finger
@@ -2003,7 +2066,7 @@ struct VideoLayerView: UIViewRepresentable {
             passthroughIDs = [:]
             passthroughPoints = [:]
             nextPassthroughID = 1
-            receiver?.sendTouches(phase: "cancelled", points: [])
+            receiver?.sendTouches(phase: "cancelled", points: [], time: CACurrentMediaTime())
         }
 
         private func routeTouches(_ phase: String, _ touches: Set<UITouch>, _ event: UIEvent?, ended: Bool) {

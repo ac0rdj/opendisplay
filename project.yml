@@ -167,6 +167,8 @@ targets:
       - Mac/ClickCounter.swift
       - Mac/ScrollPhaser.swift
       - Mac/ScrollSmoother.swift
+      - Mac/GesturePlayer.swift
+      - Mac/ScreenTick.swift
       - Mac/SystemActions.swift
       - Mac/AndroidUSBFunction.swift
       - Mac/USBAccessory.swift
@@ -207,6 +209,7 @@ targets:
       - Shared/RemotePicture.swift
       - Shared/GhostInk.swift
       - Shared/GestureGate.swift
+      - Shared/TwoFingerFilter.swift
       - Shared/PenCurve.swift
       - Shared/HostAction.swift
       - Shared/PenLane.swift
