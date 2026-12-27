@@ -9,6 +9,8 @@ mod desktop;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod play;
+#[cfg(windows)]
 mod remote;
 #[cfg(windows)]
 mod stage;
@@ -28,6 +30,8 @@ enum Command {
     /// The real sender on a real screen: pen, fingers and latency. Covers
     /// the screen for about two minutes and moves the pointer.
     Desktop(desktop::Args),
+    /// Gestures from a file into whatever app is on a screen.
+    Play(play::Args),
 }
 
 #[cfg(windows)]
@@ -43,6 +47,7 @@ fn main() -> anyhow::Result<()> {
         Command::Encoder(args) => encoder::run(&args),
         Command::Stream(args) => stream::run(&args),
         Command::Desktop(args) => desktop::run(&args),
+        Command::Play(args) => play::run(&args),
     }
 }
 

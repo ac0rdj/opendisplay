@@ -20,7 +20,7 @@ use opendisplay_proto::control::{Pencil, PencilPhase};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::{PEN_FLAG_ERASER, PEN_FLAG_INVERTED};
+use windows::Win32::UI::WindowsAndMessaging::{PEN_FLAG_ERASER, PEN_FLAG_INVERTED, SetCursorPos};
 
 use crate::canvas::{Canvas, Log};
 use crate::remote::Remote;
@@ -62,13 +62,13 @@ fn idle() -> Duration {
 }
 
 /// The real sender, streaming to `remote`.
-struct Sender {
+pub struct Sender {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
 impl Sender {
-    fn start(remote: &Remote, source: Source, mbps: u32) -> Self {
+    pub fn start(remote: &Remote, source: Source, mbps: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let target = Target {
             net: Net::Addr(remote.addr),
@@ -110,6 +110,50 @@ impl Drop for Sender {
             _ => {}
         }
     }
+}
+
+/// A pencil sample as an iPad sends it, normalized.
+pub fn pencil(phase: PencilPhase, x: f64, y: f64, tool: Option<&str>) -> ControlMessage {
+    ControlMessage::Pencil(Pencil {
+        phase,
+        x,
+        y,
+        pressure: 0.6,
+        azimuth: 0.0,
+        altitude: PI / 3.0,
+        rotation: FRAC_PI_2,
+        tool: tool.map(Into::into),
+        t: None,
+    })
+}
+
+/// The screen `--display` names.
+pub fn screen(display: &str) -> Result<(Monitor, Source)> {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    ensure!(
+        !console::screen_locked(),
+        "this PC is locked; the test needs its desktop"
+    );
+    let source = match display {
+        "primary" => Source::Primary,
+        name => Source::Name(format!(r"\\.\{}", name.trim_start_matches(r"\\.\"))),
+    };
+    Ok((monitor::pick(display::monitors(), &source)?, source))
+}
+
+/// Wait for a minute without anyone at the PC, for so many minutes at most.
+pub fn quiet(patience: u64) -> Result<()> {
+    let patience = Instant::now() + Duration::from_secs(patience * 60);
+    if idle() < IDLE {
+        println!("waiting for a minute without mouse or keyboard");
+    }
+    while idle() < IDLE {
+        if Instant::now() > patience {
+            bail!("somebody is using this PC; nothing was tested");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
 }
 
 struct Test {
@@ -166,17 +210,7 @@ impl Test {
 
     fn pen(&self, phase: PencilPhase, at: (i32, i32), tool: Option<&str>) -> ControlMessage {
         let (x, y) = self.normal(at.0, at.1);
-        ControlMessage::Pencil(Pencil {
-            phase,
-            x,
-            y,
-            pressure: 0.6,
-            azimuth: 0.0,
-            altitude: PI / 3.0,
-            rotation: FRAC_PI_2,
-            tool: tool.map(Into::into),
-            t: None,
-        })
+        pencil(phase, x, y, tool)
     }
 
     fn draw(&mut self, tiles: bool) -> Result<Drawn> {
@@ -233,6 +267,13 @@ impl Test {
             event.len() == SAMPLES,
             &format!("{name}: {} of {SAMPLES} samples in the app", event.len()),
         );
+        let missing: Vec<_> = (0..SAMPLES)
+            .filter(|&i| !first.contains_key(&spot(i)))
+            .map(|i| format!("{i} ({} of a stroke's {across})", i % across + 1))
+            .collect();
+        if !missing.is_empty() {
+            println!("     missing: {}", missing.join(", "));
+        }
         self.check(
             watched > 60 && ink.len() == watched,
             &format!("{name}: ink seen {} of {watched} times", ink.len()),
@@ -409,26 +450,8 @@ fn row(name: &str, event: &[f64], ink: &[f64], tiles: u32, video: u32) {
 }
 
 pub fn run(args: &Args) -> Result<()> {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
-    ensure!(
-        !console::screen_locked(),
-        "this PC is locked; the test needs its desktop"
-    );
-    let source = match args.display.as_str() {
-        "primary" => Source::Primary,
-        name => Source::Name(format!(r"\\.\{}", name.trim_start_matches(r"\\.\"))),
-    };
-    let screen = monitor::pick(display::monitors(), &source)?;
-    let patience = Instant::now() + Duration::from_secs(args.patience * 60);
-    if idle() < IDLE {
-        println!("waiting for a minute without mouse or keyboard");
-    }
-    while idle() < IDLE {
-        if Instant::now() > patience {
-            bail!("somebody is using this PC; nothing was tested");
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    let (screen, source) = screen(&args.display)?;
+    quiet(args.patience)?;
     println!(
         "{} {}x{} at {} Hz, HEVC {} Mbit/s, loopback TCP; times are p50 / p90 / p99",
         screen.device_name,
@@ -455,8 +478,20 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     let (remote, _sender) = test.connect(true)?;
-    test.eraser_and_hold(&remote)?;
+    // The session's first gesture, with the pointer on another screen: it
+    // must land under the fingers all the same.
+    let elsewhere = display::monitors()
+        .into_iter()
+        .find(|m| m.device_name != test.screen.device_name);
+    match elsewhere {
+        Some(m) => {
+            unsafe { SetCursorPos(m.rect.left + 200, m.rect.top + 200)? };
+            println!("     pointer parked on {}", m.device_name);
+        }
+        None => println!("     one screen only: the pointer is not parked elsewhere"),
+    }
     test.fingers(&remote)?;
+    test.eraser_and_hold(&remote)?;
     test.motion(&remote)?;
     println!("\nall rounds");
     for (name, d) in ["tiles", "video"].iter().zip(&all) {

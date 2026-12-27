@@ -175,17 +175,24 @@ unsafe fn create(rect: Rect) -> Result<HWND> {
             Some(instance),
             None,
         )?;
-        // Raw input names the device it came from; injected input has none.
-        let device = |usage| RAWINPUTDEVICE {
-            usUsagePage: 1,
-            usUsage: usage,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: window,
-        };
-        RegisterRawInputDevices(&[device(2), device(6)], size_of::<RAWINPUTDEVICE>() as u32)?;
+        hear_devices(window)?;
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         Ok(window)
     }
+}
+
+/// Send `window` raw input. It names the device it came from; injected input
+/// has none.
+pub fn hear_devices(window: HWND) -> Result<()> {
+    let device = |usage| RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: usage,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: window,
+    };
+    let devices = [device(2), device(6)];
+    unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32)? };
+    Ok(())
 }
 
 unsafe fn serve() {
@@ -361,7 +368,7 @@ unsafe fn pointer(window: HWND, message: u32, id: u32) {
 }
 
 /// Whether raw input came from a device rather than from injection.
-unsafe fn from_device(input: LPARAM) -> bool {
+pub unsafe fn from_device(input: LPARAM) -> bool {
     let mut header = RAWINPUTHEADER::default();
     let mut size = size_of::<RAWINPUTHEADER>() as u32;
     let read = unsafe {
